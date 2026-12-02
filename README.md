@@ -1,6 +1,6 @@
 # zzz-account-record
 
-绝区零一条龙的第三方插件：每天记录丁尼、菲林、母带与可抽次数，可选记录月卡剩余天数。
+绝区零一条龙的第三方插件：每天记录丁尼、菲林、母带并计算抽数，可选记录月卡剩余天数。
 
 插件本体在 [`account_record/`](account_record/)，安装、用法与设置见
 [account_record/README.md](account_record/README.md)。
