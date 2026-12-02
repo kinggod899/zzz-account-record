@@ -1,0 +1,20 @@
+screen_id: asset_store
+screen_name: 资产-信源清单
+app_id: account_record
+pc_alt: false
+area_list:
+# 左侧导航第二个「绳网会员」，点它进绳网会员界面
+- area_name: 按钮-绳网会员
+  id_mark: true
+  pc_rect:
+  - 15
+  - 230
+  - 300
+  - 330
+  text: 绳网会员
+  lcs_percent: 0.7
+  template_sub_dir: ''
+  template_id: ''
+  template_match_threshold: 0.7
+  color_range: null
+  goto_list: []

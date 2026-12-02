@@ -1,0 +1,41 @@
+screen_id: asset_menu
+screen_name: 资产-菜单主界面
+app_id: account_record
+pc_alt: false
+area_list:
+# 整条货币栏：横向放到全宽，纵向卡在顶部。
+#
+# 为什么横向要全宽：之前把左边界往右收，丁尼 15478543 就被切片
+# （1450 起 -> 5478543，更窄 -> 8）。既然取值靠「从右往左第几个数」，
+# 左边多读出来的等级、电量根本不会被取到，所以横向放宽是零风险的。
+#
+# 纵向不能跟着放宽：实测 y 到 300 会读到日历上的日期数字，位次就乱了。
+# 0-120 覆盖货币栏本身（实测文字在 y≈28-75）。
+- area_name: 货币条
+  id_mark: false
+  pc_rect:
+  - 0
+  - 0
+  - 1920
+  - 120
+  text: ''
+  lcs_percent: 0.5
+  template_sub_dir: ''
+  template_id: ''
+  template_match_threshold: 0.7
+  color_range: null
+  goto_list: []
+- area_name: 底部功能栏
+  id_mark: false
+  pc_rect:
+  - 640
+  - 995
+  - 900
+  - 1075
+  text: 代理人
+  lcs_percent: 0.6
+  template_sub_dir: ''
+  template_id: ''
+  template_match_threshold: 0.7
+  color_range: null
+  goto_list: []

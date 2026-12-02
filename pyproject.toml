@@ -1,0 +1,11 @@
+[project]
+name = "zzz-account-record"
+version = "0.1.0"
+description = "ZenlessZoneZero-OneDragon plugin: daily asset record"
+requires-python = ">=3.11"
+readme = "README.md"
+license = { text = "MIT" }
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
