@@ -205,6 +205,9 @@ def show_desktop_notice(
     pid_file = _pid_file(ctx, app_id)
     _kill_previous(pid_file)
 
+    # 启动的不是外部程序：就是本插件 desktop_notice/host.py，用 Python 解释器跑它。
+    # 解释器取一条龙配置里的 python（同目录的 pythonw，避免弹黑框），
+    # 不启动任何用户没装的东西。
     command: list[str] = [
         resolve_pythonw(ctx),
         str(host),

@@ -60,12 +60,34 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _load_run_notice():
+    """按文件路径加载同目录的 notice_window.py，不依赖模块名解析。
+
+    这里刻意不写 `import notice_window`：本文件是被独立进程直接执行的脚本，
+    没有包上下文，靠 sys.path 上恰好有本目录才能 import 成功 —— 换个启动方式
+    或某个环境把 sys.path 改了就会失败。按文件路径显式加载，路径由
+    `__file__` 推出来，装到哪都能找对。
+    """
+    module_path = Path(__file__).resolve().parent / 'notice_window.py'
+    if not module_path.is_file():
+        raise FileNotFoundError(f'提醒窗口模块缺失: {module_path}')
+
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location('account_record_notice_window', module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'无法加载提醒窗口模块: {module_path}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.run_notice
+
+
 def main(argv: list[str] | None = None) -> int:
     """启动提醒窗口并阻塞到用户关闭。"""
     args = parse_args(sys.argv[1:] if argv is None else argv)
     _ensure_sys_path(args.src_dir)
 
-    from notice_window import run_notice
+    run_notice = _load_run_notice()
 
     code = run_notice(
         message=args.message,
