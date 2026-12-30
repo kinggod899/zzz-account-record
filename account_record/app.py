@@ -41,7 +41,7 @@ from zzz_od.application.zzz_application import ZApplication
 from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 from zzz_od.operation.transport import Transport
 
-from . import const, diag, history, reader, tails
+from . import const, diag, history, reader, report, tails, trend
 from .desktop_notice.launcher import show_desktop_notice
 
 if TYPE_CHECKING:
@@ -372,6 +372,7 @@ class AccountRecordApp(ZApplication):
         if self.monthly_days is not None:
             snapshot['monthly_days'] = self.monthly_days
         history.save_snapshot(self.ctx, snapshot)
+        report.write_report(self.ctx)
 
         self._push_notice(day, snapshot, previous)
         self._maybe_desktop_warning()
@@ -388,6 +389,10 @@ class AccountRecordApp(ZApplication):
         lines.append(self._value_line('菲林', snapshot.get('film'), previous, 'film'))
         lines.append(self._value_line('母带', snapshot.get('tape'), previous, 'tape'))
         lines.append(self._value_line('可抽次数', snapshot.get('pulls'), previous, 'pulls'))
+
+        trend_line = trend.format_trend_line(history.load_snapshots(self.ctx))
+        if trend_line:
+            lines.append(trend_line)
 
         if self.monthly_days is not None:
             text = f'月卡剩余：{self.monthly_days} 天'
