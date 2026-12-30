@@ -28,6 +28,110 @@ METRICS: tuple[tuple[str, str], ...] = (
 
 DEFAULT_ORDER: tuple[str, ...] = tuple(key for key, _ in METRICS)
 
+CHART_TYPES: tuple[tuple[str, str], ...] = (
+    ('area', '面积折线'),
+    ('line', '纯折线'),
+    ('bar', '柱状图'),
+)
+"""图表样式：面积折线 / 纯折线 / 柱状图。"""
+
+REPORT_THEMES: tuple[tuple[str, str], ...] = (
+    ('auto', '跟随系统'),
+    ('light', '浅色'),
+    ('dark', '深色'),
+)
+"""离线报告主题。"""
+
+COLUMN_CHOICES: tuple[tuple[int, str], ...] = (
+    (0, '自动'),
+    (1, '1 列'),
+    (2, '2 列'),
+    (3, '3 列'),
+    (4, '4 列'),
+)
+"""方块网格每行列数，0 表示按窗口宽度自动。"""
+
+STYLE_RADIUS_MIN: int = 0
+STYLE_RADIUS_MAX: int = 24
+STYLE_RADIUS_DEFAULT: int = 10
+
+DEFAULT_STYLE: dict[str, Any] = {
+    'chart': 'area',
+    'color': '',
+    'grid': True,
+    'dots': True,
+    'radius': STYLE_RADIUS_DEFAULT,
+    'columns': 0,
+    'theme': 'auto',
+}
+"""趋势页与离线报告的外观样式默认值。
+
+* ``chart``：``area`` / ``line`` / ``bar``；
+* ``color``：主色 ``#rrggbb``，空字符串表示跟随主题默认蓝；
+* ``grid`` / ``dots``：是否显示横向网格线 / 数据点；
+* ``radius``：卡片圆角像素（0–24）；
+* ``columns``：方块网格固定列数，0 为按宽度自动；
+* ``theme``：离线报告主题 ``auto`` / ``light`` / ``dark``。
+"""
+
+_HEX_DIGITS = set('0123456789abcdefABCDEF')
+
+
+def normalize_color(value: object) -> str:
+    """把颜色整理成小写 ``#rrggbb``；非法或空值返回空字符串（跟随主题）。"""
+    if not isinstance(value, str):
+        return ''
+    text = value.strip()
+    if len(text) != 7 or not text.startswith('#'):
+        return ''
+    if any(ch not in _HEX_DIGITS for ch in text[1:]):
+        return ''
+    return text.lower()
+
+
+def hex_to_rgb(color: str) -> tuple[int, int, int] | None:
+    """``#rrggbb`` 转 ``(r, g, b)``；非法返回 None。"""
+    normalized = normalize_color(color)
+    if not normalized:
+        return None
+    return int(normalized[1:3], 16), int(normalized[3:5], 16), int(normalized[5:7], 16)
+
+
+def normalize_style(style: object) -> dict[str, Any]:
+    """把外部传入的样式字典整理成合法值：未知项丢弃、越界值收回默认。"""
+    result = dict(DEFAULT_STYLE)
+    if not isinstance(style, dict):
+        return result
+
+    chart = style.get('chart')
+    if isinstance(chart, str) and any(key == chart for key, _ in CHART_TYPES):
+        result['chart'] = chart
+
+    result['color'] = normalize_color(style.get('color'))
+
+    for flag in ('grid', 'dots'):
+        value = style.get(flag)
+        if isinstance(value, bool):
+            result[flag] = value
+
+    radius = style.get('radius')
+    if isinstance(radius, int) and not isinstance(radius, bool):
+        result['radius'] = max(STYLE_RADIUS_MIN, min(STYLE_RADIUS_MAX, radius))
+    elif isinstance(radius, float) and radius == int(radius):
+        result['radius'] = max(STYLE_RADIUS_MIN, min(STYLE_RADIUS_MAX, int(radius)))
+
+    columns = style.get('columns')
+    if isinstance(columns, int) and not isinstance(columns, bool):
+        allowed = {choice for choice, _ in COLUMN_CHOICES}
+        if columns in allowed:
+            result['columns'] = columns
+
+    theme = style.get('theme')
+    if isinstance(theme, str) and any(key == theme for key, _ in REPORT_THEMES):
+        result['theme'] = theme
+
+    return result
+
 
 def metric_label(key: str) -> str:
     """取指标中文名；未知键原样返回。"""

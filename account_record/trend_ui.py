@@ -10,13 +10,27 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QUrl
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QColorDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton as _QtPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 from qfluentwidgets import (
     CaptionLabel,
+    CheckBox,
+    ComboBox,
     FluentIcon,
     PushButton,
+    Slider,
     StrongBodyLabel,
     TransparentPushButton,
     isDarkTheme,
@@ -36,18 +50,27 @@ MAX_CHART_POINTS = 90
 METRICS: tuple[tuple[str, str], ...] = trend.METRICS
 
 
-def _palette() -> dict[str, QColor]:
+def _palette(style: dict | None = None) -> dict:
+    """按深浅主题 + 自定义样式（主色、圆角）给出绘制用的颜色。"""
     dark = isDarkTheme()
+    current = style if isinstance(style, dict) else trend.DEFAULT_STYLE
+    rgb = trend.hex_to_rgb(current.get('color', ''))
+    if rgb is not None:
+        base = QColor(*rgb)
+    else:
+        base = QColor('#60cdff' if dark else '#0f6cbd')
+    fill_alpha = 70 if dark else 55
     return {
         'bg': QColor('#1f1f1f' if dark else '#ffffff'),
         'border': QColor('#3a3a3a' if dark else '#e2e2e2'),
         'grid': QColor('#333333' if dark else '#ececec'),
         'text': QColor('#a8a8a8' if dark else '#666666'),
         'strong': QColor('#f0f0f0' if dark else '#1f1f1f'),
-        'line': QColor('#60cdff' if dark else '#0f6cbd'),
-        'fill_top': QColor(96, 205, 255, 70) if dark else QColor(15, 108, 189, 55),
-        'fill_bottom': QColor(96, 205, 255, 0) if dark else QColor(15, 108, 189, 0),
+        'line': base,
+        'fill_top': QColor(base.red(), base.green(), base.blue(), fill_alpha),
+        'fill_bottom': QColor(base.red(), base.green(), base.blue(), 0),
         'dot_border': QColor('#1f1f1f' if dark else '#ffffff'),
+        'radius': int(current.get('radius', trend.STYLE_RADIUS_DEFAULT)),
     }
 
 
@@ -114,6 +137,7 @@ class TrendChart(QWidget):
         self._selected: int | None = None
         self._key: str = trend.TREND_KEY
         self._framed: bool = framed
+        self._style: dict = dict(trend.DEFAULT_STYLE)
         self.setMinimumHeight(CHART_MIN_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -122,6 +146,11 @@ class TrendChart(QWidget):
         self._points = points
         self._key = key
         self._selected = None
+        self.update()
+
+    def set_style(self, style: dict) -> None:
+        """更新图表外观（折线/面积/柱状、网格、数据点、主色、圆角）。"""
+        self._style = trend.normalize_style(style)
         self.update()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
@@ -136,14 +165,19 @@ class TrendChart(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pal = _palette()
+        style = self._style
+        chart_type = style.get('chart', 'area')
+        show_grid = bool(style.get('grid', True))
+        show_dots = bool(style.get('dots', True))
+        pal = _palette(style)
 
         outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         self._coords = []
         if self._framed:
             painter.setPen(QPen(pal['border'], 1))
             painter.setBrush(pal['bg'])
-            painter.drawRoundedRect(outer, 10, 10)
+            radius = pal['radius']
+            painter.drawRoundedRect(outer, radius, radius)
 
         base_font = self.font()
         base_font.setPointSizeF(max(8.0, base_font.pointSizeF() - 1))
@@ -174,13 +208,18 @@ class TrendChart(QWidget):
             max(10.0, inner.height() - 24),
         )
 
-        # 横向网格 + Y 轴刻度
+        # 横向网格 + Y 轴刻度；关掉网格时只留底部基线
         last_index = len(tick_values) - 1
         for index, tick in enumerate(tick_values):
             y = plot.bottom() - (tick - y_min) / (y_max - y_min) * plot.height()
             edge = index in (0, last_index)
-            painter.setPen(QPen(pal['grid'], 1, Qt.PenStyle.SolidLine if edge else Qt.PenStyle.DashLine))
-            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            if show_grid or index == 0:
+                if show_grid:
+                    pen_style = Qt.PenStyle.SolidLine if edge else Qt.PenStyle.DashLine
+                    painter.setPen(QPen(pal['grid'], 1, pen_style))
+                else:
+                    painter.setPen(QPen(pal['border'], 1))
+                painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             painter.setPen(pal['text'])
             painter.drawText(
                 QRectF(inner.left(), y - 9, left - 6, 18),
@@ -222,33 +261,54 @@ class TrendChart(QWidget):
         if self._selected is not None and not (0 <= self._selected < count):
             self._selected = None
 
-        # 折线 + 面积填充
-        if count >= 2:
-            line_path = QPainterPath(coords[0])
-            for point in coords[1:]:
-                line_path.lineTo(point)
-
-            fill_path = QPainterPath(line_path)
-            fill_path.lineTo(QPointF(coords[-1].x(), plot.bottom()))
-            fill_path.lineTo(QPointF(coords[0].x(), plot.bottom()))
-            fill_path.closeSubpath()
-            gradient = QLinearGradient(0, plot.top(), 0, plot.bottom())
-            gradient.setColorAt(0.0, pal['fill_top'])
-            gradient.setColorAt(1.0, pal['fill_bottom'])
+        if chart_type == 'bar':
+            # 柱状图：从基线往上画圆角柱
+            bar_width = max(2.0, min(20.0, plot.width() / max(1, count) * 0.58))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(gradient)
-            painter.drawPath(fill_path)
+            painter.setBrush(pal['line'])
+            for index, point in enumerate(coords):
+                height = max(1.0, plot.bottom() - point.y())
+                left_x = point.x() - bar_width / 2
+                if left_x < plot.left():
+                    left_x = plot.left()
+                if left_x + bar_width > plot.right():
+                    left_x = plot.right() - bar_width
+                bar_rect = QRectF(left_x, point.y(), bar_width, height)
+                bar_radius = min(3.0, bar_width / 2)
+                painter.drawRoundedRect(bar_rect, bar_radius, bar_radius)
+                if height > bar_radius:
+                    painter.drawRect(QRectF(left_x, point.y() + bar_radius, bar_width, height - bar_radius))
+        else:
+            # 折线（面积折线多一层渐变填充）
+            if count >= 2:
+                line_path = QPainterPath(coords[0])
+                for point in coords[1:]:
+                    line_path.lineTo(point)
 
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(pal['line'], 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.drawPath(line_path)
+                if chart_type == 'area':
+                    fill_path = QPainterPath(line_path)
+                    fill_path.lineTo(QPointF(coords[-1].x(), plot.bottom()))
+                    fill_path.lineTo(QPointF(coords[0].x(), plot.bottom()))
+                    fill_path.closeSubpath()
+                    gradient = QLinearGradient(0, plot.top(), 0, plot.bottom())
+                    gradient.setColorAt(0.0, pal['fill_top'])
+                    gradient.setColorAt(1.0, pal['fill_bottom'])
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(gradient)
+                    painter.drawPath(fill_path)
+
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(pal['line'], 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                painter.drawPath(line_path)
 
         # 数据点
-        radius = 3.0 if count <= 40 else 1.8
-        painter.setPen(QPen(pal['dot_border'], 1.2))
-        painter.setBrush(pal['line'])
-        for point in coords:
-            painter.drawEllipse(point, radius, radius)
+        if show_dots or self._selected is not None:
+            radius = 3.0 if count <= 40 else 1.8
+            painter.setPen(QPen(pal['dot_border'], 1.2))
+            painter.setBrush(pal['line'])
+            for index, point in enumerate(coords):
+                if show_dots or index == self._selected:
+                    painter.drawEllipse(point, radius, radius)
 
         # 选中的点：竖向参考线 + 高亮圆点 + 日期/数值标签
         if self._selected is not None:
@@ -290,16 +350,25 @@ class TrendChart(QWidget):
 
 
 class _TileFrame(QWidget):
-    """正方形方块底板：画圆角背景与边框，深浅主题取自 _palette。"""
+    """正方形方块底板：画圆角背景与边框，颜色与圆角取自 _palette(style)。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._style: dict = dict(trend.DEFAULT_STYLE)
+
+    def set_style(self, style: dict) -> None:
+        self._style = trend.normalize_style(style)
+        self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pal = _palette()
+        pal = _palette(self._style)
+        radius = float(pal['radius'])
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         painter.setPen(QPen(pal['border'], 1))
         painter.setBrush(pal['bg'])
-        painter.drawRoundedRect(rect, 10, 10)
+        painter.drawRoundedRect(rect, radius, radius)
         painter.end()
 
 
@@ -355,6 +424,7 @@ class _TileGrid(QWidget):
     GAP = 14
     MIN_SIDE = 260
     MAX_SIDE = 420
+    MAX_SIDE_FIXED = 560
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -364,7 +434,13 @@ class _TileGrid(QWidget):
         self._cols: int = 1
         self._cell: int = 0
         self._side: int = 0
+        self._columns: int = 0
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_columns(self, columns: int) -> None:
+        """固定每行列数；0 表示按宽度自动。"""
+        self._columns = max(0, int(columns))
+        self._reflow()
 
     def set_tiles(self, tiles: dict[str, QWidget]) -> None:
         self._tiles = tiles
@@ -398,10 +474,15 @@ class _TileGrid(QWidget):
             self.setFixedHeight(0)
             return
 
-        cols = max(1, (width + self.GAP) // (self.MIN_SIDE + self.GAP))
-        cols = min(cols, len(keys))
-        side = min(self.MAX_SIDE, (width - self.GAP * (cols - 1)) // cols)
-        side = max(200, side)
+        if self._columns > 0:
+            cols = min(self._columns, len(keys))
+            max_side = self.MAX_SIDE_FIXED
+        else:
+            cols = max(1, (width + self.GAP) // (self.MIN_SIDE + self.GAP))
+            cols = min(cols, len(keys))
+            max_side = self.MAX_SIDE
+        side = (width - self.GAP * (cols - 1)) // cols
+        side = max(160, min(max_side, side))
         self._cols, self._side, self._cell = cols, side, side + self.GAP
 
         for index, key in enumerate(keys):
@@ -416,6 +497,199 @@ class _TileGrid(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
         self._reflow()
+
+
+_PRESET_COLORS: tuple[tuple[str, str], ...] = (
+    ('#0f6cbd', '蓝'),
+    ('#00a6a6', '青'),
+    ('#1a7f37', '绿'),
+    ('#d97706', '橙'),
+    ('#cf222e', '红'),
+    ('#8250df', '紫'),
+    ('#d6409f', '粉'),
+)
+"""样式面板里的预设主色（空字符串表示跟随主题默认色，单独用「默认」按钮）。"""
+
+
+class _StylePopup(QFrame):
+    """「样式」弹出面板：图表类型、主色、网格、数据点、圆角、列数、报告主题。"""
+
+    def __init__(self, panel: 'AssetTrendPanel') -> None:
+        super().__init__(panel, Qt.WindowType.Popup)
+        self._panel = panel
+        self._style: dict = dict(trend.DEFAULT_STYLE)
+        self._syncing = False
+        self.setObjectName('trendStylePopup')
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 12, 14, 10)
+        outer.setSpacing(8)
+        outer.addWidget(StrongBodyLabel('样式设置', self))
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        row = 0
+
+        grid.addWidget(CaptionLabel('图表类型', self), row, 0)
+        self.chart_combo = ComboBox(self)
+        for key, label in trend.CHART_TYPES:
+            self.chart_combo.addItem(label, userData=key)
+        self.chart_combo.setFixedWidth(140)
+        grid.addWidget(self.chart_combo, row, 1)
+        row += 1
+
+        grid.addWidget(CaptionLabel('主题色', self), row, 0)
+        color_row = QHBoxLayout()
+        color_row.setSpacing(5)
+        self.default_color_button = TransparentPushButton('默认', self)
+        self.default_color_button.setToolTip('跟随主题默认蓝色')
+        self.default_color_button.setCheckable(True)
+        color_row.addWidget(self.default_color_button)
+        self._swatches: dict[str, _QtPushButton] = {}
+        for color, name in _PRESET_COLORS:
+            swatch = _QtPushButton(self)
+            swatch.setFixedSize(22, 22)
+            swatch.setCheckable(True)
+            swatch.setCursor(Qt.CursorShape.PointingHandCursor)
+            swatch.setToolTip(f'{name} {color}')
+            swatch.clicked.connect(lambda checked=False, c=color: self._pick_color(c))
+            self._swatches[color] = swatch
+            color_row.addWidget(swatch)
+        self.custom_color_button = TransparentPushButton('自定义…', self)
+        self.custom_color_button.setToolTip('用取色器选一个自定义主色')
+        self.custom_color_button.clicked.connect(self._choose_custom_color)
+        color_row.addWidget(self.custom_color_button)
+        color_row.addStretch(1)
+        grid.addLayout(color_row, row, 1)
+        row += 1
+
+        grid.addWidget(CaptionLabel('显示', self), row, 0)
+        check_row = QHBoxLayout()
+        check_row.setSpacing(14)
+        self.grid_check = CheckBox('网格线', self)
+        self.dots_check = CheckBox('数据点', self)
+        check_row.addWidget(self.grid_check)
+        check_row.addWidget(self.dots_check)
+        check_row.addStretch(1)
+        grid.addLayout(check_row, row, 1)
+        row += 1
+
+        grid.addWidget(CaptionLabel('卡片圆角', self), row, 0)
+        radius_row = QHBoxLayout()
+        radius_row.setSpacing(8)
+        self.radius_slider = Slider(Qt.Orientation.Horizontal, self)
+        self.radius_slider.setRange(trend.STYLE_RADIUS_MIN, trend.STYLE_RADIUS_MAX)
+        self.radius_slider.setFixedWidth(130)
+        self.radius_value = CaptionLabel('10 px', self)
+        radius_row.addWidget(self.radius_slider)
+        radius_row.addWidget(self.radius_value)
+        radius_row.addStretch(1)
+        grid.addLayout(radius_row, row, 1)
+        row += 1
+
+        grid.addWidget(CaptionLabel('每行列数', self), row, 0)
+        self.columns_combo = ComboBox(self)
+        for value, label in trend.COLUMN_CHOICES:
+            self.columns_combo.addItem(label, userData=value)
+        self.columns_combo.setFixedWidth(140)
+        grid.addWidget(self.columns_combo, row, 1)
+        row += 1
+
+        grid.addWidget(CaptionLabel('报告主题', self), row, 0)
+        self.theme_combo = ComboBox(self)
+        for key, label in trend.REPORT_THEMES:
+            self.theme_combo.addItem(label, userData=key)
+        self.theme_combo.setFixedWidth(140)
+        grid.addWidget(self.theme_combo, row, 1)
+        outer.addLayout(grid)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.reset_button = TransparentPushButton('重置样式', self)
+        self.reset_button.clicked.connect(panel.reset_style)
+        footer.addWidget(self.reset_button)
+        outer.addLayout(footer)
+
+        self.default_color_button.clicked.connect(lambda: self._pick_color(''))
+        self.chart_combo.currentIndexChanged.connect(self._on_changed)
+        self.columns_combo.currentIndexChanged.connect(self._on_changed)
+        self.theme_combo.currentIndexChanged.connect(self._on_changed)
+        self.grid_check.stateChanged.connect(self._on_changed)
+        self.dots_check.stateChanged.connect(self._on_changed)
+        self.radius_slider.valueChanged.connect(self._on_changed)
+        self._paint_swatches()
+
+    def sync_theme(self) -> None:
+        """弹窗底色与色块描边跟随深浅主题。"""
+        dark = isDarkTheme()
+        bg = '#252525' if dark else '#ffffff'
+        border = '#3c3c3c' if dark else '#e2e2e2'
+        self.setStyleSheet(
+            f'#trendStylePopup {{ background: {bg}; border: 1px solid {border}; border-radius: 8px; }}'
+        )
+        self._paint_swatches()
+
+    def _paint_swatches(self) -> None:
+        ring = '#ffffff' if isDarkTheme() else '#1f1f1f'
+        for color, swatch in self._swatches.items():
+            swatch.setStyleSheet(
+                f'QPushButton {{ background: {color}; border: 2px solid transparent; border-radius: 11px; }}'
+                f'QPushButton:checked {{ border: 2px solid {ring}; }}'
+            )
+
+    def set_style(self, style: dict) -> None:
+        """把样式同步进控件，不触发回调。"""
+        self._style = trend.normalize_style(style)
+        self._syncing = True
+        try:
+            chart_index = self.chart_combo.findData(self._style['chart'])
+            self.chart_combo.setCurrentIndex(chart_index if chart_index >= 0 else 0)
+            columns_index = self.columns_combo.findData(self._style['columns'])
+            self.columns_combo.setCurrentIndex(columns_index if columns_index >= 0 else 0)
+            theme_index = self.theme_combo.findData(self._style['theme'])
+            self.theme_combo.setCurrentIndex(theme_index if theme_index >= 0 else 0)
+            self.grid_check.setChecked(bool(self._style['grid']))
+            self.dots_check.setChecked(bool(self._style['dots']))
+            self.radius_slider.setValue(int(self._style['radius']))
+            self.radius_value.setText(f"{self._style['radius']} px")
+            color = self._style['color']
+            self.default_color_button.setChecked(color == '')
+            for preset, swatch in self._swatches.items():
+                swatch.setChecked(preset == color)
+        finally:
+            self._syncing = False
+
+    def _pick_color(self, color: str) -> None:
+        self._style['color'] = trend.normalize_color(color)
+        self.set_style(self._style)
+        self._panel.apply_style(self._style)
+
+    def _choose_custom_color(self) -> None:
+        current = self._style.get('color') or ''
+        rgb = trend.hex_to_rgb(current)
+        if rgb is None:
+            rgb = trend.hex_to_rgb(_palette()['line'].name())
+        chosen = QColorDialog.getColor(QColor(*rgb), self, '选择主题色')
+        if chosen.isValid():
+            self._pick_color(chosen.name())
+
+    def _on_changed(self, *_args) -> None:
+        if self._syncing:
+            return
+        style = {
+            'chart': self.chart_combo.currentData(),
+            'color': self._style.get('color', ''),
+            'grid': self.grid_check.isChecked(),
+            'dots': self.dots_check.isChecked(),
+            'radius': int(self.radius_slider.value()),
+            'columns': self.columns_combo.currentData(),
+            'theme': self.theme_combo.currentData(),
+        }
+        self._style = trend.normalize_style(style)
+        self.radius_value.setText(f"{self._style['radius']} px")
+        self._panel.apply_style(self._style)
 
 
 class AssetTrendPanel(QWidget):
@@ -434,9 +708,17 @@ class AssetTrendPanel(QWidget):
         except Exception:
             log.warning('资产趋势：读取展示偏好失败，按默认处理', exc_info=True)
             order, hidden = list(trend.DEFAULT_ORDER), []
+        try:
+            style = prefs.load_style(ctx)
+        except Exception:
+            log.warning('资产趋势：读取样式偏好失败，按默认处理', exc_info=True)
+            style = dict(trend.DEFAULT_STYLE)
         self._order: list[str] = trend.normalize_order(order)
         self._hidden: set[str] = set(trend.normalize_hidden(hidden))
+        self._style: dict = trend.normalize_style(style)
+        self._style_popup: _StylePopup | None = None
         self._build_ui()
+        self._apply_style(self._style)
         self.refresh()
 
     def _build_ui(self) -> None:
@@ -449,8 +731,12 @@ class AssetTrendPanel(QWidget):
         title = StrongBodyLabel('资产趋势', self)
         header.addWidget(title)
         header.addStretch(1)
+        self.style_button = PushButton('样式', self)
+        self.style_button.setToolTip('自定义图表类型、主题色、网格线、数据点、圆角、列数与报告主题')
+        self.style_button.clicked.connect(self._toggle_style_popup)
+        header.addWidget(self.style_button)
         self.reset_button = TransparentPushButton('恢复默认', self)
-        self.reset_button.setToolTip('恢复默认顺序并显示全部指标')
+        self.reset_button.setToolTip('恢复默认顺序、显示全部指标并重置样式')
         self.reset_button.clicked.connect(self.reset_prefs)
         header.addWidget(self.reset_button)
         self.refresh_button = PushButton('刷新', self)
@@ -463,8 +749,8 @@ class AssetTrendPanel(QWidget):
 
         self.hint_label = CaptionLabel(
             '数据来自 plugin_data/account_record/snapshots.json；同一天多次记录只取最后一次有效值。'
-            '拖动方块标题左侧的 ⠿ 调整顺序，点「隐藏」收起指标；顺序与显隐会同步到离线报告。'
-            '点击图上任意位置可查看当天具体数值。',
+            '拖动方块标题左侧的 ⠿ 调整顺序，点「隐藏」收起指标，点「样式」自定义图表外观；'
+            '顺序、显隐与样式会同步到离线报告。点击图上任意位置可查看当天具体数值。',
             self,
         )
         self.hint_label.setWordWrap(True)
@@ -550,14 +836,59 @@ class AssetTrendPanel(QWidget):
         self.hidden_bar.setVisible(True)
 
     def _persist(self) -> None:
-        """保存顺序与显隐，并重写离线报告。"""
+        """保存顺序、显隐与样式，并重写离线报告。"""
         hidden_in_order = [key for key in self._order if key in self._hidden]
         self._order, saved_hidden = prefs.save_prefs(self.ctx, self._order, hidden_in_order)
         self._hidden = set(saved_hidden)
+        self._style = prefs.save_style(self.ctx, self._style)
         try:
             report.write_report(self.ctx)
         except Exception:
             log.warning('资产趋势：偏好变更后重写报告失败', exc_info=True)
+
+    # ---------- 样式 ----------
+
+    def _apply_style(self, style: dict) -> None:
+        """把样式应用到所有方块、图表与网格（不落盘）。"""
+        self._style = trend.normalize_style(style)
+        for tile in self._tiles.values():
+            if hasattr(tile, 'set_style'):
+                tile.set_style(self._style)
+        for chart in self._charts.values():
+            chart.set_style(self._style)
+        self._grid.set_columns(self._style['columns'])
+        if self._style_popup is not None:
+            self._style_popup.set_style(self._style)
+
+    def apply_style(self, style: dict) -> None:
+        """应用并保存样式，同时重写离线报告。"""
+        self._apply_style(style)
+        self._persist()
+
+    def reset_style(self) -> None:
+        """只把样式恢复为默认值。"""
+        self._apply_style(dict(trend.DEFAULT_STYLE))
+        self._persist()
+
+    def _toggle_style_popup(self) -> None:
+        popup = self._style_popup
+        if popup is not None and popup.isVisible():
+            popup.hide()
+            return
+        if popup is None:
+            self._style_popup = popup = _StylePopup(self)
+        popup.sync_theme()
+        popup.set_style(self._style)
+        popup.adjustSize()
+        anchor = self.style_button.mapToGlobal(QPoint(self.style_button.width() - popup.width(), self.style_button.height() + 6))
+        screen = QApplication.screenAt(anchor)
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(area.left() + 6, min(anchor.x(), area.right() - popup.width() - 6))
+            y = max(area.top() + 6, min(anchor.y(), area.bottom() - popup.height() - 6))
+            anchor = QPoint(x, y)
+        popup.move(anchor)
+        popup.show()
 
     def hide_metric(self, key: str) -> None:
         if key in self._hidden:
@@ -577,6 +908,7 @@ class AssetTrendPanel(QWidget):
         self._order = list(trend.DEFAULT_ORDER)
         self._hidden = set()
         self._apply_layout()
+        self._apply_style(dict(trend.DEFAULT_STYLE))
         self._persist()
 
     def move_dragged_to(self, key: str, global_pos) -> None:

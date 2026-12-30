@@ -1,9 +1,10 @@
 """资产趋势的离线 HTML 报告。
 
 生成一份自包含的 ``trend.html``：不依赖网络、不引外部脚本（仅一段内联 JS 处理
-指标拖动排序、隐藏/显示与圆点点击读数），内嵌 CSS 与 SVG，深色/浅色主题随系统切换。
+指标拖动排序、隐藏/显示、样式调整与圆点点击读数），内嵌 CSS 与 SVG，深色/浅色主题随系统切换。
 每个指标一张正方形卡片，按网格排列；可拖动标题栏左侧的 ``⠿`` 调整顺序、点「隐藏」
-收起指标，改动记在浏览器 localStorage 里（「恢复默认」回到生成时的顺序与显隐）。
+收起指标，点「样式」调整图表类型 / 主色 / 网格线 / 数据点 / 圆角 / 列数 / 报告主题；
+改动记在浏览器 localStorage 里（「恢复默认」回到生成时的顺序、显隐与样式）。
 默认落在插件数据目录 ``plugin_data/account_record/trend.html``，
 每次记录完自动重写；侧栏「资产趋势」页的「打开趋势报告」按钮会重新生成并用默认浏览器打开。
 """
@@ -41,6 +42,18 @@ _PAD_LEFT: int = 64
 _PAD_RIGHT: int = 26
 _PAD_TOP: int = 26
 _PAD_BOTTOM: int = 36
+
+_OPTION_HTML: dict[str, str] = {
+    'chart': ''.join(
+        f'<option value="{key}">{html.escape(label)}</option>' for key, label in trend.CHART_TYPES
+    ),
+    'columns': ''.join(
+        f'<option value="{value}">{html.escape(label)}</option>' for value, label in trend.COLUMN_CHOICES
+    ),
+    'theme': ''.join(
+        f'<option value="{key}">{html.escape(label)}</option>' for key, label in trend.REPORT_THEMES
+    ),
+}
 
 
 def _axis_label(value: float, key: str) -> str:
@@ -103,8 +116,14 @@ def _nice_axis(values: list[int], integer_only: bool) -> tuple[float, float, lis
     return y_min, y_max, ticks
 
 
-def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
-    """把一个指标的按日序列画成内联 SVG 折线图（视口接近 4:3，适配正方形卡片）。"""
+def _svg_chart(items: list[tuple[str, int]], key: str, variant: str) -> str:
+    """把一个指标的按日序列画成内联 SVG（视口接近 4:3，适配正方形卡片）。
+
+    Args:
+        items: [(日期, 数值)]。
+        key: 指标键。
+        variant: ``line``（折线，同时带可切换显示的面积填充多边形）或 ``bar``（柱状）。
+    """
     width, height = _CHART_W, _CHART_H
     left = _PAD_LEFT
     right = width - _PAD_RIGHT
@@ -139,7 +158,7 @@ def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
         f'aria-label="{html.escape(trend.metric_label(key))}趋势">'
     ]
 
-    # 网格与 Y 轴
+    # 网格与 Y 轴（关掉网格时由 CSS 隐藏 .grid 线，只留上下基线）
     for index, tick in enumerate(tick_values):
         y = y_at(tick)
         edge = index in (0, len(tick_values) - 1)
@@ -155,8 +174,8 @@ def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
     if count <= max_labels:
         label_indices = list(range(count))
     else:
-        step = (count - 1) / (max_labels - 1)
-        label_indices = sorted({int(round(step * i)) for i in range(max_labels)})
+        step_x = (count - 1) / (max_labels - 1)
+        label_indices = sorted({int(round(step_x * i)) for i in range(max_labels)})
     for index in label_indices:
         day = items[index][0]
         short = day[5:] if len(day) >= 10 else day
@@ -167,20 +186,30 @@ def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
 
     coords = [(x_at(i), y_at(value)) for i, (_, value) in enumerate(items)]
 
-    if count >= 2:
+    if variant == 'bar':
+        bar_w = max(2.0, min(20.0, plot_w / max(1, count) * 0.58))
+        for x, y in coords:
+            bar_h = max(1.0, bottom - y)
+            bar_x = min(max(x - bar_w / 2, left), right - bar_w)
+            parts.append(
+                f'<rect x="{bar_x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{bar_h:.1f}" '
+                'rx="2" class="bar"/>'
+            )
+    elif count >= 2:
         points = ' '.join(f'{x:.1f},{y:.1f}' for x, y in coords)
         area = f'{coords[0][0]:.1f},{bottom} {points} {coords[-1][0]:.1f},{bottom}'
+        gradient_id = f'fill-{key}-{variant}'
         parts.append(
-            f'<defs><linearGradient id="fill-{key}" x1="0" y1="0" x2="0" y2="1">'
+            f'<defs><linearGradient id="{gradient_id}" x1="0" y1="0" x2="0" y2="1">'
             '<stop offset="0" style="stop-color:var(--line);stop-opacity:.28"/>'
             '<stop offset="1" style="stop-color:var(--line);stop-opacity:0"/>'
             '</linearGradient></defs>'
         )
-        parts.append(f'<polygon points="{area}" fill="url(#fill-{key})"/>')
+        parts.append(f'<polygon points="{area}" fill="url(#{gradient_id})" class="area-fill"/>')
         parts.append(f'<polyline points="{points}" class="line"/>')
 
     radius = 3.4 if count <= 40 else 2.0
-    for index, ((day, value), (x, y)) in enumerate(zip(items, coords)):
+    for (day, value), (x, y) in zip(items, coords):
         parts.append(
             f'<g class="pt" data-day="{html.escape(day)}" data-value="{value}">'
             f'<circle cx="{x:.1f}" cy="{y:.1f}" r="12" class="hit"/>'
@@ -234,8 +263,13 @@ def _summary_card(key: str, series: list[tuple[str, int]], hidden: bool = False)
     )
 
 
-def _chart_section(key: str, series: list[tuple[str, int]], hidden: bool = False) -> str:
-    """单个指标的正方形图表卡片：拖动柄 + 标题 + 隐藏按钮 + 最新值 + 读数 + SVG。"""
+def _chart_section(
+    key: str,
+    series: list[tuple[str, int]],
+    hidden: bool = False,
+    chart_type: str = 'area',
+) -> str:
+    """单个指标的正方形图表卡片：拖动柄 + 标题 + 隐藏按钮 + 最新值 + 读数 + 折线/柱状 SVG。"""
     label = _METRIC_LABELS.get(key, key)
     hidden_class = ' is-hidden' if hidden else ''
     delta_text, delta_class = _delta_info(series)
@@ -255,7 +289,10 @@ def _chart_section(key: str, series: list[tuple[str, int]], hidden: bool = False
         f'<div class="chart-summary">{latest_html}'
         f'<span class="chart-delta {delta_class}">{html.escape(delta_text)}</span></div>'
         f'<div class="chart-readout">{html.escape(readout)}</div>'
-        f'{_svg_chart(series, key)}'
+        f'<div class="chart-variants" data-chart="{chart_type}">'
+        f'<div class="chart-variant" data-variant="line">{_svg_chart(series, key, "line")}</div>'
+        f'<div class="chart-variant" data-variant="bar">{_svg_chart(series, key, "bar")}</div>'
+        '</div>'
         '</section>'
     )
 
@@ -281,10 +318,28 @@ def _table_html(records: list[dict[str, Any]]) -> str:
     )
 
 
+def _style_panel_html() -> str:
+    return (
+        '<div class="style-panel" id="style-panel" hidden>'
+        f'<label>图表类型<select id="st-chart">{_OPTION_HTML["chart"]}</select></label>'
+        '<label>主题色<span class="color-wrap"><input type="color" id="st-color" value="#0f6cbd">'
+        '<button type="button" class="ghost-btn" id="st-color-default">跟随主题</button></span></label>'
+        '<label class="check"><input type="checkbox" id="st-grid">网格线</label>'
+        '<label class="check"><input type="checkbox" id="st-dots">数据点</label>'
+        '<label>卡片圆角<span class="range-wrap"><input type="range" id="st-radius" min="0" max="24" step="1">'
+        '<span id="st-radius-val">10 px</span></span></label>'
+        f'<label>每行列数<select id="st-columns">{_OPTION_HTML["columns"]}</select></label>'
+        f'<label>报告主题<select id="st-theme">{_OPTION_HTML["theme"]}</select></label>'
+        '<button type="button" class="ghost-btn" id="st-reset">重置样式</button>'
+        '</div>'
+    )
+
+
 def generate_report_html(
     records: Iterable[dict[str, Any]],
     order: Iterable[str] | None = None,
     hidden: Iterable[str] | None = None,
+    style: dict[str, Any] | None = None,
 ) -> str:
     """根据快照列表生成完整 HTML 报告字符串。
 
@@ -292,11 +347,19 @@ def generate_report_html(
         records: 快照列表。
         order: 指标展示顺序（缺省用默认顺序，缺失指标自动补在末尾）。
         hidden: 默认隐藏的指标（页面里点「显示」可恢复）。
+        style: 外观样式（见 ``trend.DEFAULT_STYLE``），缺省用默认样式。
     """
     record_list = [item for item in records if isinstance(item, dict)]
     order_keys = trend.normalize_order(order)
     hidden_list = trend.normalize_hidden(hidden)
     hidden_set = set(hidden_list)
+    style_dict = trend.normalize_style(style)
+    chart_type = style_dict['chart']
+    radius = style_dict['radius']
+    columns = style_dict['columns']
+    theme = style_dict['theme']
+    custom_color = style_dict['color']
+
     series_by_key = {
         key: trend.daily_series(record_list, key)[-MAX_REPORT_POINTS:]
         for key in order_keys
@@ -324,7 +387,7 @@ def generate_report_html(
         for key in order_keys
     )
     chart_sections = ''.join(
-        _chart_section(key, series_by_key[key], key in hidden_set)
+        _chart_section(key, series_by_key[key], key in hidden_set, chart_type)
         for key in order_keys
     )
 
@@ -334,28 +397,46 @@ def generate_report_html(
         ensure_ascii=False,
     )
     embedded_labels = json.dumps(_METRIC_LABELS, ensure_ascii=False)
+    embedded_style = json.dumps(style_dict, ensure_ascii=False)
+
+    body_classes: list[str] = []
+    if not style_dict['dots']:
+        body_classes.append('no-dots')
+    if not style_dict['grid']:
+        body_classes.append('no-grid')
+    body_class_attr = f' class="{" ".join(body_classes)}"' if body_classes else ''
+    html_style_attr = f' style="--line: {custom_color}"' if custom_color else ''
 
     generated_at = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     return f"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="{theme}"{html_style_attr}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>绝区零 · 账号资产趋势</title>
 <style>
 :root {{
+  color-scheme: light dark; --radius: {radius}px; --line: var(--line-default);
+}}
+:root, :root[data-theme="light"] {{
   --bg: #f4f5f7; --card: #ffffff; --border: #e2e4e8; --text: #1f2328;
-  --muted: #6b7280; --grid: #e7e9ec; --line: #0f6cbd;
+  --muted: #6b7280; --grid: #e7e9ec; --line-default: #0f6cbd;
   --up: #cf222e; --down: #1a7f37;
 }}
+:root[data-theme="dark"] {{
+  --bg: #141414; --card: #1f1f1f; --border: #343434; --text: #ececec;
+  --muted: #9d9d9d; --grid: #2f2f2f; --line-default: #60cdff;
+  --up: #ff6b6b; --down: #3fb950;
+}}
 @media (prefers-color-scheme: dark) {{
-  :root {{
+  :root[data-theme="auto"] {{
     --bg: #141414; --card: #1f1f1f; --border: #343434; --text: #ececec;
-    --muted: #9d9d9d; --grid: #2f2f2f; --line: #60cdff;
+    --muted: #9d9d9d; --grid: #2f2f2f; --line-default: #60cdff;
     --up: #ff6b6b; --down: #3fb950;
   }}
 }}
 * {{ box-sizing: border-box; }}
+[hidden] {{ display: none !important; }}
 body {{
   margin: 0; padding: 28px 16px 40px; background: var(--bg); color: var(--text);
   font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
@@ -374,6 +455,22 @@ h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
 }}
 .ghost-btn:hover {{ border-color: var(--line); color: var(--line); }}
 #reset-prefs {{ margin-left: auto; }}
+.style-panel {{
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  margin: 0 0 12px; padding: 12px 14px; background: var(--card);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  color: var(--muted); font-size: 12px;
+}}
+.style-panel label {{ display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }}
+.style-panel select, .style-panel input[type="color"] {{
+  font: inherit; color: var(--text); background: var(--card);
+  border: 1px solid var(--border); border-radius: 6px; padding: 2px 6px;
+}}
+.style-panel input[type="color"] {{ width: 34px; height: 24px; padding: 1px; cursor: pointer; }}
+.style-panel input[type="range"] {{ width: 110px; accent-color: var(--line); }}
+.style-panel input[type="checkbox"] {{ accent-color: var(--line); }}
+.color-wrap, .range-wrap {{ display: inline-flex; align-items: center; gap: 6px; }}
+#st-radius-val {{ min-width: 40px; font-variant-numeric: tabular-nums; }}
 .hidden-bar {{
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
   margin: 0 0 12px; color: var(--muted); font-size: 12px;
@@ -388,7 +485,7 @@ h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
   gap: 12px; margin-bottom: 18px;
 }}
 .card {{
-  background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 14px 16px;
 }}
 .card-label {{ color: var(--muted); font-size: 12px; }}
@@ -402,8 +499,12 @@ h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
   display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 14px;
 }}
+.charts[data-cols="1"] {{ grid-template-columns: repeat(1, minmax(0, 1fr)); }}
+.charts[data-cols="2"] {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+.charts[data-cols="3"] {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+.charts[data-cols="4"] {{ grid-template-columns: repeat(4, minmax(0, 1fr)); }}
 .chart-card {{
-  background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 12px 14px 8px; display: flex; flex-direction: column;
   aspect-ratio: 1 / 1; min-width: 0; overflow: hidden;
   transition: box-shadow .15s, opacity .15s;
@@ -427,24 +528,30 @@ h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
 .chart-hide:hover {{ border-color: var(--border); color: var(--text); background: var(--grid); }}
 .chart-latest {{ font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }}
 .chart-delta {{ font-size: 12px; }}
-.chart-card svg {{
-  flex: 1 1 auto; min-height: 0; width: 100%; height: 100%;
-  display: block; margin-top: 4px;
-}}
+.chart-variants {{ flex: 1 1 auto; min-height: 0; display: flex; margin-top: 4px; }}
+.chart-variant {{ display: none; width: 100%; height: 100%; min-height: 0; }}
+.chart-variants[data-chart="area"] .chart-variant[data-variant="line"],
+.chart-variants[data-chart="line"] .chart-variant[data-variant="line"],
+.chart-variants[data-chart="bar"] .chart-variant[data-variant="bar"] {{ display: block; }}
+.chart-variants[data-chart="line"] .area-fill {{ display: none; }}
+.chart-card svg {{ width: 100%; height: 100%; display: block; }}
 .chart-card svg text {{ font-family: inherit; }}
 .axis {{ fill: var(--muted); font-size: 12px; }}
 .latest {{ fill: var(--text); font-size: 13px; font-weight: 600; }}
 .line {{ fill: none; stroke: var(--line); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }}
+.bar {{ fill: var(--line); opacity: .82; }}
 .dot {{ fill: var(--line); stroke: var(--card); stroke-width: 1.2; }}
 .pt {{ cursor: pointer; }}
 .pt .hit {{ fill: transparent; }}
 .pt:hover .dot {{ r: 4.6px; }}
-.pt.selected .dot {{ fill: var(--text); stroke-width: 2; r: 5.4px; }}
+.pt.selected .dot {{ fill: var(--text); stroke-width: 2; r: 5.4px; display: inline; }}
+.no-dots .dot {{ display: none; }}
 .grid {{ stroke: var(--grid); stroke-width: 1; stroke-dasharray: 3 4; }}
 .axis-line {{ stroke: var(--border); stroke-width: 1; }}
+.no-grid .grid {{ display: none; }}
 .details {{
   margin-top: 18px; background: var(--card); border: 1px solid var(--border);
-  border-radius: 12px; padding: 12px 16px;
+  border-radius: var(--radius); padding: 12px 16px;
 }}
 .details summary {{ cursor: pointer; font-size: 14px; font-weight: 600; }}
 .table-wrap {{ overflow-x: auto; margin-top: 10px; }}
@@ -457,17 +564,19 @@ td.time {{ color: var(--muted); }}
 footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: center; }}
 </style>
 </head>
-<body>
+<body{body_class_attr}>
 <div class="wrap">
   <h1>绝区零 · 账号资产趋势</h1>
   <p class="meta">{meta}</p>
   <div class="order-bar">
-    <span>拖动图表卡片左上角的 ⠿ 可调整顺序；点卡片上的「隐藏」可收起指标；改动会记在这个浏览器里。</span>
+    <span>拖动图表卡片左上角的 ⠿ 可调整顺序；点卡片上的「隐藏」可收起指标；点「样式」可自定义外观；改动会记在这个浏览器里。</span>
+    <button type="button" class="ghost-btn" id="toggle-style">样式</button>
     <button type="button" class="ghost-btn" id="reset-prefs" hidden>恢复默认</button>
   </div>
+  {_style_panel_html()}
   <div class="hidden-bar" id="hidden-bar" hidden></div>
   <section class="cards">{cards}</section>
-  <section class="charts">{chart_sections}</section>
+  <section class="charts" data-cols="{columns}">{chart_sections}</section>
   {_table_html(record_list)}
   <footer>由 zzz-account-record 生成 · {generated_at} · 数据来源 snapshots.json（同一天只取最后一次有效值）</footer>
 </div>
@@ -476,11 +585,24 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
   var LABELS = {embedded_labels};
   var DEFAULT_ORDER = {embedded_order};
   var DEFAULT_HIDDEN = {embedded_hidden};
+  var DEFAULT_STYLE = {embedded_style};
   var STORAGE_KEY = '{STORAGE_KEY}';
   var chartsEl = document.querySelector('.charts');
   var cardsEl = document.querySelector('.cards');
   var hiddenBar = document.getElementById('hidden-bar');
   var resetBtn = document.getElementById('reset-prefs');
+  var stylePanel = document.getElementById('style-panel');
+  var toggleStyleBtn = document.getElementById('toggle-style');
+  var stChart = document.getElementById('st-chart');
+  var stColor = document.getElementById('st-color');
+  var stColorDefault = document.getElementById('st-color-default');
+  var stGrid = document.getElementById('st-grid');
+  var stDots = document.getElementById('st-dots');
+  var stRadius = document.getElementById('st-radius');
+  var stRadiusVal = document.getElementById('st-radius-val');
+  var stColumns = document.getElementById('st-columns');
+  var stTheme = document.getElementById('st-theme');
+  var stReset = document.getElementById('st-reset');
   var dragItem = null;
 
   function children(container) {{
@@ -510,8 +632,25 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
     }}
     return result;
   }}
+  function normalizeColor(value) {{
+    return (typeof value === 'string' && /^#[0-9a-fA-F]{{6}}$/.test(value)) ? value.toLowerCase() : '';
+  }}
+  function normalizeStyle(style) {{
+    var src = (style && typeof style === 'object') ? style : {{}};
+    var result = {{}};
+    result.chart = ['area', 'line', 'bar'].indexOf(src.chart) >= 0 ? src.chart : DEFAULT_STYLE.chart;
+    result.color = normalizeColor(src.color);
+    result.grid = typeof src.grid === 'boolean' ? src.grid : DEFAULT_STYLE.grid;
+    result.dots = typeof src.dots === 'boolean' ? src.dots : DEFAULT_STYLE.dots;
+    var radius = Number(src.radius);
+    result.radius = isFinite(radius) ? Math.max(0, Math.min(24, Math.round(radius))) : DEFAULT_STYLE.radius;
+    var columns = Number(src.columns);
+    result.columns = [0, 1, 2, 3, 4].indexOf(columns) >= 0 ? columns : DEFAULT_STYLE.columns;
+    result.theme = ['auto', 'light', 'dark'].indexOf(src.theme) >= 0 ? src.theme : DEFAULT_STYLE.theme;
+    return result;
+  }}
   function defaultState() {{
-    return {{ order: DEFAULT_ORDER.slice(), hidden: DEFAULT_HIDDEN.slice() }};
+    return {{ order: DEFAULT_ORDER.slice(), hidden: DEFAULT_HIDDEN.slice(), style: normalizeStyle(DEFAULT_STYLE) }};
   }}
   function loadState() {{
     try {{
@@ -519,7 +658,11 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
       if (raw) {{
         var parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {{
-          return {{ order: normalizeOrder(parsed.order), hidden: normalizeHidden(parsed.hidden) }};
+          return {{
+            order: normalizeOrder(parsed.order),
+            hidden: normalizeHidden(parsed.hidden),
+            style: normalizeStyle(parsed.style)
+          }};
         }}
       }}
     }} catch (e) {{}}
@@ -555,8 +698,46 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
   }}
 
   function updateReset() {{
-    var changed = JSON.stringify(state) !== JSON.stringify({{ order: DEFAULT_ORDER, hidden: DEFAULT_HIDDEN }});
+    var changed = JSON.stringify(state) !== JSON.stringify(defaultState());
     resetBtn.hidden = !changed;
+  }}
+
+  function syncStyleControls() {{
+    var style = state.style;
+    stChart.value = style.chart;
+    stGrid.checked = style.grid;
+    stDots.checked = style.dots;
+    stRadius.value = String(style.radius);
+    stRadiusVal.textContent = style.radius + ' px';
+    stColumns.value = String(style.columns);
+    stTheme.value = style.theme;
+    if (style.color) {{
+      stColor.value = style.color;
+    }} else {{
+      var fallback = getComputedStyle(document.documentElement).getPropertyValue('--line-default').trim();
+      stColor.value = /^#[0-9a-fA-F]{{6}}$/.test(fallback) ? fallback : '#0f6cbd';
+    }}
+  }}
+
+  function applyStyle() {{
+    var style = state.style;
+    var root = document.documentElement;
+    root.dataset.theme = style.theme;
+    root.style.colorScheme = style.theme === 'auto' ? 'light dark' : style.theme;
+    if (style.color) {{
+      root.style.setProperty('--line', style.color);
+    }} else {{
+      root.style.removeProperty('--line');
+    }}
+    root.style.setProperty('--radius', style.radius + 'px');
+    document.body.classList.toggle('no-dots', !style.dots);
+    document.body.classList.toggle('no-grid', !style.grid);
+    chartsEl.dataset.cols = String(style.columns);
+    Array.prototype.forEach.call(document.querySelectorAll('.chart-variants'), function (el) {{
+      el.dataset.chart = style.chart;
+    }});
+    syncStyleControls();
+    updateReset();
   }}
 
   function applyState() {{
@@ -574,7 +755,7 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
       }});
     }});
     renderHiddenBar();
-    updateReset();
+    applyStyle();
   }}
 
   Array.prototype.forEach.call(document.querySelectorAll('.chart-hide'), function (btn) {{
@@ -592,6 +773,59 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
     state = defaultState();
     applyState();
     try {{ localStorage.removeItem(STORAGE_KEY); }} catch (e) {{}}
+  }});
+
+  toggleStyleBtn.addEventListener('click', function () {{
+    stylePanel.hidden = !stylePanel.hidden;
+  }});
+
+  stChart.addEventListener('change', function () {{
+    state.style.chart = stChart.value;
+    applyStyle();
+    saveState();
+  }});
+  stColor.addEventListener('input', function () {{
+    var color = normalizeColor(stColor.value);
+    if (color) {{
+      state.style.color = color;
+      applyStyle();
+      saveState();
+    }}
+  }});
+  stColorDefault.addEventListener('click', function () {{
+    state.style.color = '';
+    applyStyle();
+    saveState();
+  }});
+  stGrid.addEventListener('change', function () {{
+    state.style.grid = stGrid.checked;
+    applyStyle();
+    saveState();
+  }});
+  stDots.addEventListener('change', function () {{
+    state.style.dots = stDots.checked;
+    applyStyle();
+    saveState();
+  }});
+  stRadius.addEventListener('input', function () {{
+    state.style.radius = Math.max(0, Math.min(24, Number(stRadius.value) || 0));
+    applyStyle();
+    saveState();
+  }});
+  stColumns.addEventListener('change', function () {{
+    state.style.columns = Number(stColumns.value) || 0;
+    applyStyle();
+    saveState();
+  }});
+  stTheme.addEventListener('change', function () {{
+    state.style.theme = stTheme.value;
+    applyStyle();
+    saveState();
+  }});
+  stReset.addEventListener('click', function () {{
+    state.style = normalizeStyle(DEFAULT_STYLE);
+    applyStyle();
+    saveState();
   }});
 
   Array.prototype.forEach.call(document.querySelectorAll('.chart-card'), function (card) {{
@@ -664,18 +898,19 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
     saveState();
   }});
 
-  // 圆点点击读数
+  // 圆点点击读数（折线/柱状两套图各自绑定）
   Array.prototype.forEach.call(document.querySelectorAll('.chart-card'), function (card) {{
-    var svg = card.querySelector('svg');
     var readout = card.querySelector('.chart-readout');
-    if (!svg || !readout) return;
-    svg.addEventListener('click', function (ev) {{
-      var pt = ev.target.closest('.pt');
-      if (!pt) return;
-      svg.querySelectorAll('.pt.selected').forEach(function (el) {{ el.classList.remove('selected'); }});
-      pt.classList.add('selected');
-      var value = Number(pt.dataset.value);
-      readout.textContent = pt.dataset.day + '：' + value.toLocaleString('zh-CN');
+    if (!readout) return;
+    Array.prototype.forEach.call(card.querySelectorAll('svg'), function (svg) {{
+      svg.addEventListener('click', function (ev) {{
+        var pt = ev.target.closest('.pt');
+        if (!pt) return;
+        Array.prototype.forEach.call(card.querySelectorAll('.pt.selected'), function (el) {{ el.classList.remove('selected'); }});
+        pt.classList.add('selected');
+        var value = Number(pt.dataset.value);
+        readout.textContent = pt.dataset.day + '：' + value.toLocaleString('zh-CN');
+      }});
     }});
   }});
 
@@ -696,7 +931,8 @@ def write_report(ctx) -> Path | None:
     try:
         records = history.load_snapshots(ctx)
         order, hidden = prefs.load_prefs(ctx)
-        html_text = generate_report_html(records, order, hidden)
+        style = prefs.load_style(ctx)
+        html_text = generate_report_html(records, order, hidden, style)
         path = ctx.get_plugin_data_dir(APP_ID) / REPORT_FILE_NAME
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(html_text, encoding='utf-8')
