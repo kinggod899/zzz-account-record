@@ -1,18 +1,20 @@
 """资产趋势界面：把 snapshots.json 画成折线图。
 
 * ``TrendChart``：纯 QPainter 画的折线图控件（不依赖 QtCharts），跟随深浅主题；
-* ``AssetTrendPanel``：指标选择 + 数值摘要 + 折线图；
+* ``AssetTrendPanel``：依次展示全部指标（可抽次数 / 菲林 / 母带 / 丁尼 / 月卡剩余天数），
+  每个指标一张折线图 + 最新值 + 较上次变化；
 * ``AssetTrendInterface``：一条龙侧栏页面，由 sidebar.py 挂到主窗口。
 """
 
 from __future__ import annotations
+
+import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
-    ComboBox,
     FluentIcon,
     PushButton,
     StrongBodyLabel,
@@ -26,9 +28,9 @@ from . import history, report, trend
 
 NAV_TEXT = '资产趋势'
 OBJECT_NAME = 'account_record_trend_interface'
-CHART_MIN_HEIGHT = 320
+CHART_MIN_HEIGHT = 230
 MAX_CHART_POINTS = 90
-"""图上最多画最近多少天，避免几百个点挤成一团。"""
+"""每个图最多画最近多少天，避免几百个点挤成一团。"""
 
 METRICS: tuple[tuple[str, str], ...] = (
     ('pulls', '可抽次数'),
@@ -56,11 +58,9 @@ def _palette() -> dict[str, QColor]:
 
 def _format_axis(value: float, key: str) -> str:
     """坐标轴刻度文字：丁尼用「万」缩写，其余取整加千分位。"""
-    if key == 'dinny':
-        if abs(value) >= 10000:
-            text = f'{value / 10000:.1f}'.rstrip('0').rstrip('.')
-            return f'{text}万'
-        return f'{value:,.0f}'
+    if key == 'dinny' and abs(value) >= 10000:
+        text = f'{value / 10000:.1f}'.rstrip('0').rstrip('.')
+        return f'{text}万'
     return f'{value:,.0f}'
 
 
@@ -68,20 +68,73 @@ def _format_value(value: int) -> str:
     return f'{value:,}'
 
 
+def _nice_axis(values: list[int], integer_only: bool) -> tuple[float, float, list[float]]:
+    """算出一组好看的 Y 轴刻度：步长取 1/2/2.5/5×10^n，非丁尼指标至少为 1。"""
+    low, high = float(min(values)), float(max(values))
+    if high == low:
+        delta = max(1.0, abs(high) * 0.1)
+        low, high = low - delta, high + delta
+    raw = (high - low) / 4
+    magnitude = 10 ** math.floor(math.log10(raw)) if raw > 0 else 1
+    norm = raw / magnitude
+    if norm <= 1:
+        step = 1.0
+    elif norm <= 2:
+        step = 2.0
+    elif norm <= 2.5:
+        step = 2.5
+    elif norm <= 5:
+        step = 5.0
+    else:
+        step = 10.0
+    step *= magnitude
+    if integer_only:
+        step = max(1.0, float(round(step)))
+    y_min = math.floor(low / step) * step
+    y_max = math.ceil(high / step) * step
+    if y_min < 0 and min(values) >= 0:
+        y_min = 0.0
+    if y_max <= y_min:
+        y_max = y_min + step
+    ticks: list[float] = []
+    value = y_min
+    while value <= y_max + step * 0.001:
+        ticks.append(round(value, 6))
+        value += step
+    if ticks[-1] < y_max - step * 0.001:
+        ticks.append(y_max)
+    return y_min, y_max, ticks
+
+
 class TrendChart(QWidget):
-    """折线图控件：网格、Y 轴刻度、折线、面积填充、最新值标注。"""
+    """折线图控件：网格、Y 轴刻度、折线、面积填充、最新值标注。
+
+    点击图上任意位置会选中最近的数据点，画出竖向参考线和带具体日期/数值的标签。
+    """
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._points: list[tuple[str, int]] = []
+        self._coords: list[QPointF] = []
+        self._selected: int | None = None
         self._key: str = trend.TREND_KEY
         self.setMinimumHeight(CHART_MIN_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_points(self, points: list[tuple[str, int]], key: str) -> None:
         self._points = points
-        self._key = key
+        self._selected = None
         self.update()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        """点击选择最近的数据点并显示具体数字。"""
+        if event.button() == Qt.MouseButton.LeftButton and self._coords and self._points:
+            click_x = event.position().x()
+            nearest = min(range(len(self._coords)), key=lambda i: abs(self._coords[i].x() - click_x))
+            self._selected = nearest
+            self.update()
+        super().mousePressEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         painter = QPainter(self)
@@ -89,6 +142,7 @@ class TrendChart(QWidget):
         pal = _palette()
 
         outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        self._coords = []
         painter.setPen(QPen(pal['border'], 1))
         painter.setBrush(pal['bg'])
         painter.drawRoundedRect(outer, 10, 10)
@@ -97,7 +151,7 @@ class TrendChart(QWidget):
         base_font.setPointSizeF(max(8.0, base_font.pointSizeF() - 1))
         painter.setFont(base_font)
 
-        inner = outer.adjusted(16, 16, -16, -14)
+        inner = outer.adjusted(16, 14, -16, -10)
         if not self._points:
             painter.setPen(pal['text'])
             painter.drawText(
@@ -110,31 +164,25 @@ class TrendChart(QWidget):
 
         points = self._points
         values = [value for _, value in points]
-        low, high = min(values), max(values)
-        if high == low:
-            pad = max(1.0, abs(high) * 0.1)
-        else:
-            pad = (high - low) * 0.15
-        y_min = max(0.0, low - pad) if low >= 0 else low - pad
-        y_max = high + pad
-        if y_max == y_min:
-            y_max = y_min + 1
+        y_min, y_max, tick_values = _nice_axis(values, integer_only=(self._key != 'dinny'))
 
         metrics = painter.fontMetrics()
-        y_labels = [_format_axis(y_min + (y_max - y_min) * i / 4, self._key) for i in range(5)]
+        y_labels = [_format_axis(tick, self._key) for tick in tick_values]
         left = 14 + max(metrics.horizontalAdvance(text) for text in y_labels) + 10
-        plot = QRectF(inner.left() + left, inner.top(), max(10.0, inner.width() - left), max(10.0, inner.height() - 30))
+        plot = QRectF(inner.left() + left, inner.top(), max(10.0, inner.width() - left), max(10.0, inner.height() - 28))
 
         # 横向网格 + Y 轴刻度
-        for i, text in enumerate(y_labels):
-            y = plot.bottom() - plot.height() * i / 4
-            painter.setPen(QPen(pal['grid'], 1, Qt.PenStyle.DashLine if 0 < i < 4 else Qt.PenStyle.SolidLine))
+        last_index = len(tick_values) - 1
+        for index, tick in enumerate(tick_values):
+            y = plot.bottom() - (tick - y_min) / (y_max - y_min) * plot.height()
+            edge = index in (0, last_index)
+            painter.setPen(QPen(pal['grid'], 1, Qt.PenStyle.SolidLine if edge else Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             painter.setPen(pal['text'])
             painter.drawText(
                 QRectF(inner.left(), y - 9, left - 8, 18),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                text,
+                y_labels[index],
             )
 
         count = len(points)
@@ -161,12 +209,15 @@ class TrendChart(QWidget):
             short = day[5:] if len(day) >= 10 else day
             x = x_at(index)
             painter.drawText(
-                QRectF(x - 30, plot.bottom() + 6, 60, 18),
+                QRectF(x - 30, plot.bottom() + 5, 60, 18),
                 Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
                 short,
             )
 
         coords = [QPointF(x_at(i), y_at(value)) for i, (_, value) in enumerate(points)]
+        self._coords = coords
+        if self._selected is not None and not (0 <= self._selected < count):
+            self._selected = None
 
         # 折线 + 面积填充
         if count >= 2:
@@ -196,35 +247,62 @@ class TrendChart(QWidget):
         for point in coords:
             painter.drawEllipse(point, radius, radius)
 
-        # 最新值标注
-        latest = coords[-1]
-        latest_text = _format_value(values[-1])
-        text_width = metrics.horizontalAdvance(latest_text) + 8
-        label_x = min(max(latest.x() - text_width / 2, plot.left()), plot.right() - text_width)
-        label_y = max(plot.top() - 16, latest.y() - 26)
-        painter.setPen(pal['strong'])
-        painter.drawText(
-            QRectF(label_x, label_y, text_width, 18),
-            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
-            latest_text,
-        )
+        # 选中的点：竖向参考线 + 高亮圆点 + 日期/数值标签
+        if self._selected is not None:
+            index = self._selected
+            day, value = points[index]
+            point = coords[index]
+            painter.setPen(QPen(pal['line'], 1, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(point.x(), plot.top()), QPointF(point.x(), plot.bottom()))
+            painter.setPen(QPen(pal['line'], 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(point, 6.5, 6.5)
+            text = f'{day}：{_format_value(value)}'
+            box_w = metrics.horizontalAdvance(text) + 16
+            box_h = 24
+            box_x = min(max(point.x() - box_w / 2, plot.left()), plot.right() - box_w)
+            box_y = point.y() - box_h - 10
+            if box_y < plot.top() - 8:
+                box_y = point.y() + 10
+            box = QRectF(box_x, box_y, box_w, box_h)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pal['strong'])
+            painter.drawRoundedRect(box, 6, 6)
+            painter.setPen(pal['bg'])
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+        else:
+            # 最新值标注
+            latest = coords[-1]
+            latest_text = _format_value(values[-1])
+            text_width = metrics.horizontalAdvance(latest_text) + 8
+            label_x = min(max(latest.x() - text_width / 2, plot.left()), plot.right() - text_width)
+            label_y = max(plot.top() - 12, latest.y() - 24)
+            painter.setPen(pal['strong'])
+            painter.drawText(
+                QRectF(label_x, label_y, text_width, 18),
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                latest_text,
+            )
         painter.end()
 
 
 class AssetTrendPanel(QWidget):
-    """侧栏页面的内容：标题、指标选择、最新值和趋势图。"""
+    """侧栏页面的内容：标题、全部指标的折线图（每项带最新值与较上次变化）。"""
 
     def __init__(self, ctx, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.ctx = ctx
         self._records: list[dict] = []
+        self._charts: dict[str, TrendChart] = {}
+        self._latest_labels: dict[str, StrongBodyLabel] = {}
+        self._delta_labels: dict[str, CaptionLabel] = {}
         self._build_ui()
         self.refresh()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(14)
 
         header = QHBoxLayout()
         header.setSpacing(8)
@@ -241,29 +319,35 @@ class AssetTrendPanel(QWidget):
 
         self.hint_label = CaptionLabel(
             '数据来自 plugin_data/account_record/snapshots.json；同一天多次记录只取最后一次有效值。'
-            '「打开趋势报告」会生成离线 HTML 并用默认浏览器打开。',
+            '点击图上任意位置可查看当天具体数值；「打开趋势报告」会生成离线 HTML 并用默认浏览器打开。',
             self,
         )
         self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
-        controls.addWidget(CaptionLabel('指标', self))
-        self.metric_combo = ComboBox(self)
-        self.metric_combo.addItems([label for _, label in METRICS])
-        self.metric_combo.setCurrentIndex(0)
-        self.metric_combo.currentIndexChanged.connect(self._redraw)
-        controls.addWidget(self.metric_combo)
-        controls.addStretch(1)
-        self.latest_label = StrongBodyLabel('', self)
-        controls.addWidget(self.latest_label)
-        self.delta_label = CaptionLabel('', self)
-        controls.addWidget(self.delta_label)
-        layout.addLayout(controls)
+        for key, label in METRICS:
+            section = QWidget(self)
+            section_layout = QVBoxLayout(section)
+            section_layout.setContentsMargins(0, 0, 0, 0)
+            section_layout.setSpacing(4)
 
-        self.chart = TrendChart(self)
-        layout.addWidget(self.chart, 1)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addWidget(StrongBodyLabel(label, section))
+            row.addStretch(1)
+            latest = StrongBodyLabel('', section)
+            row.addWidget(latest)
+            delta = CaptionLabel('', section)
+            row.addWidget(delta)
+            section_layout.addLayout(row)
+
+            chart = TrendChart(section)
+            section_layout.addWidget(chart)
+            layout.addWidget(section)
+
+            self._charts[key] = chart
+            self._latest_labels[key] = latest
+            self._delta_labels[key] = delta
 
         self.footer_label = CaptionLabel('', self)
         layout.addWidget(self.footer_label)
@@ -291,41 +375,42 @@ class AssetTrendPanel(QWidget):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
-    def _current_key(self) -> str:
-        index = self.metric_combo.currentIndex()
-        if 0 <= index < len(METRICS):
-            return METRICS[index][0]
-        return METRICS[0][0]
+    def _redraw(self) -> None:
+        days: set[str] = set()
+        for item in self._records:
+            day = str(item.get('day') or str(item.get('time', ''))[:10])
+            if day:
+                days.add(day)
 
-    def _redraw(self, *_args) -> None:
-        key = self._current_key()
-        series = trend.daily_series(self._records, key)[-MAX_CHART_POINTS:]
-        self.chart.set_points(series, key)
+        for key, _label in METRICS:
+            series = trend.daily_series(self._records, key)[-MAX_CHART_POINTS:]
+            self._charts[key].set_points(series, key)
 
-        if not series:
-            self.latest_label.setText('')
-            self.delta_label.setText('')
-            self.footer_label.setText('还没有该指标的记录。')
-            return
+            latest_label = self._latest_labels[key]
+            delta_label = self._delta_labels[key]
+            if not series:
+                latest_label.setText('—')
+                delta_label.setText('暂无记录')
+                continue
 
-        latest_day, latest_value = series[-1]
-        self.latest_label.setText(f'最新：{_format_value(latest_value)}')
-        if len(series) >= 2:
+            latest_value = series[-1][1]
+            latest_label.setText(f'最新：{_format_value(latest_value)}')
+            if len(series) < 2:
+                delta_label.setText('仅一天记录')
+                continue
             diff = latest_value - series[-2][1]
             if diff > 0:
-                delta_text = f'较上次 +{diff:,}'
+                delta_label.setText(f'较上次 +{_format_value(diff)}')
             elif diff < 0:
-                delta_text = f'较上次 {diff:,}'
+                delta_label.setText(f'较上次 {_format_value(diff)}')
             else:
-                delta_text = '较上次 持平'
-            self.delta_label.setText(delta_text)
-        else:
-            self.delta_label.setText('')
+                delta_label.setText('较上次 持平')
 
-        first_day = series[0][0]
-        self.footer_label.setText(
-            f'共 {len(series)} 天有记录 · {first_day} ~ {latest_day}'
-        )
+        if days:
+            ordered = sorted(days)
+            self.footer_label.setText(f'共 {len(ordered)} 天有记录 · {ordered[0]} ~ {ordered[-1]}')
+        else:
+            self.footer_label.setText('还没有快照记录。')
 
 
 class AssetTrendInterface(VerticalScrollInterface):

@@ -1,7 +1,9 @@
 """资产趋势的离线 HTML 报告。
 
-生成一份自包含的 ``trend.html``：不依赖网络、不引外部脚本，内嵌 CSS 与 SVG，
-深色/浅色主题随系统切换。默认落在插件数据目录 ``plugin_data/account_record/trend.html``，
+生成一份自包含的 ``trend.html``：不依赖网络、不引外部脚本（仅一段内联 JS 处理圆点点击读数），
+内嵌 CSS 与 SVG，深色/浅色主题随系统切换。5 个指标的折线图全部直接展示；
+点击任一圆点，该图标题栏右侧显示具体日期与数值。
+默认落在插件数据目录 ``plugin_data/account_record/trend.html``，
 每次记录完自动重写；侧栏「资产趋势」页的「打开趋势报告」按钮会重新生成并用默认浏览器打开。
 """
 
@@ -181,8 +183,10 @@ def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
     radius = 3.4 if count <= 40 else 2.0
     for index, ((day, value), (x, y)) in enumerate(zip(items, coords)):
         parts.append(
-            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{radius}" class="dot">'
-            f'<title>{html.escape(day)}：{_fmt_value(value)}</title></circle>'
+            f'<g class="pt" data-day="{html.escape(day)}" data-value="{value}">'
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="12" class="hit"/>'
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{radius}" class="dot"/>'
+            '</g>'
         )
 
     # 最新值标注
@@ -197,6 +201,20 @@ def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
     return ''.join(parts)
 
 
+def _delta_info(series: list[tuple[str, int]]) -> tuple[str, str]:
+    """返回 (较上次文案, CSS 类名)。"""
+    if not series:
+        return '暂无记录', 'flat'
+    if len(series) < 2:
+        return '仅一天记录', 'flat'
+    diff = series[-1][1] - series[-2][1]
+    if diff > 0:
+        return f'较上次 +{_fmt_value(diff)}', 'up'
+    if diff < 0:
+        return f'较上次 {_fmt_value(diff)}', 'down'
+    return '较上次 持平', 'flat'
+
+
 def _summary_card(key: str, series: list[tuple[str, int]]) -> str:
     label = _METRIC_LABELS.get(key, key)
     if not series:
@@ -205,19 +223,35 @@ def _summary_card(key: str, series: list[tuple[str, int]]) -> str:
             '<div class="card-value">—</div><div class="card-delta flat">暂无记录</div></div>'
         )
     latest_day, latest_value = series[-1]
-    delta_html = '<div class="card-delta flat">仅一天记录</div>'
-    if len(series) >= 2:
-        diff = latest_value - series[-2][1]
-        if diff > 0:
-            delta_html = f'<div class="card-delta up">较上次 +{_fmt_value(diff)}</div>'
-        elif diff < 0:
-            delta_html = f'<div class="card-delta down">较上次 {_fmt_value(diff)}</div>'
-        else:
-            delta_html = '<div class="card-delta flat">较上次 持平</div>'
+    delta_text, delta_class = _delta_info(series)
     return (
         f'<div class="card"><div class="card-label">{html.escape(label)}</div>'
         f'<div class="card-value">{_fmt_value(latest_value)}</div>'
-        f'{delta_html}<div class="card-day">{html.escape(latest_day)}</div></div>'
+        f'<div class="card-delta {delta_class}">{html.escape(delta_text)}</div>'
+        f'<div class="card-day">{html.escape(latest_day)}</div></div>'
+    )
+
+
+def _chart_section(key: str, series: list[tuple[str, int]]) -> str:
+    """单个指标的图表卡片：标题 + 最新值 + 较上次 + 点击读数 + SVG。"""
+    label = _METRIC_LABELS.get(key, key)
+    delta_text, delta_class = _delta_info(series)
+    if series:
+        latest_html = f'<span class="chart-latest">最新：{_fmt_value(series[-1][1])}</span>'
+        readout = '点击图中圆点查看具体数值'
+    else:
+        latest_html = '<span class="chart-latest">—</span>'
+        readout = '暂无数据'
+    return (
+        f'<section class="chart-card" data-key="{key}">'
+        '<div class="chart-head">'
+        f'<span class="chart-title">{html.escape(label)}</span>'
+        f'{latest_html}'
+        f'<span class="chart-delta {delta_class}">{html.escape(delta_text)}</span>'
+        f'<span class="chart-readout">{html.escape(readout)}</span>'
+        '</div>'
+        f'{_svg_chart(series, key)}'
+        '</section>'
     )
 
 
@@ -268,23 +302,8 @@ def generate_report_html(records: Iterable[dict[str, Any]]) -> str:
         meta = '还没有快照记录，运行一次「账号资产记录」后这里会出现趋势。'
 
     cards = ''.join(_summary_card(key, series_by_key[key]) for key in _METRIC_LABELS)
-
-    inputs: list[str] = []
-    labels: list[str] = []
-    panels: list[str] = []
-    for index, (key, label) in enumerate(_METRIC_LABELS.items()):
-        checked = ' checked' if index == 0 else ''
-        inputs.append(
-            f'<input class="tab-input" type="radio" name="metric" id="tab-{key}"{checked}>'
-        )
-        labels.append(f'<label class="tab-label" for="tab-{key}">{html.escape(label)}</label>')
-        panels.append(f'<section class="panel" id="panel-{key}">{_svg_chart(series_by_key[key], key)}</section>')
-
-    tab_css = '\n'.join(
-        f'#tab-{key}:checked ~ .tab-bar label[for="tab-{key}"] {{ background: var(--line); '
-        f'border-color: var(--line); color: #fff; }}\n'
-        f'#tab-{key}:checked ~ .panels #panel-{key} {{ display: block; }}'
-        for key in _METRIC_LABELS
+    chart_sections = ''.join(
+        _chart_section(key, series_by_key[key]) for key in _METRIC_LABELS
     )
 
     generated_at = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -330,26 +349,28 @@ h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
 .card-delta.down {{ color: var(--down); }}
 .card-delta.flat {{ color: var(--muted); }}
 .card-day {{ color: var(--muted); font-size: 11px; margin-top: 4px; }}
-.panel-card {{
+.chart-card {{
   background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-  padding: 16px 16px 12px;
+  padding: 14px 16px 10px; margin-bottom: 14px;
 }}
-.tab-input {{ position: absolute; opacity: 0; pointer-events: none; }}
-.tab-bar {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }}
-.tab-label {{
-  cursor: pointer; user-select: none; padding: 6px 14px; border-radius: 999px;
-  border: 1px solid var(--border); color: var(--muted); font-size: 13px;
-  transition: background .15s, color .15s, border-color .15s;
-}}
-.tab-label:hover {{ color: var(--text); border-color: var(--line); }}
-.panels {{ position: relative; }}
-.panel {{ display: none; }}
-.panel svg {{ display: block; width: 100%; height: auto; }}
-.panel svg text {{ font-family: inherit; }}
+.chart-head {{ display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }}
+.chart-title {{ font-size: 15px; font-weight: 600; }}
+.chart-latest {{ font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }}
+.chart-delta {{ font-size: 12px; }}
+.chart-delta.up {{ color: var(--up); }}
+.chart-delta.down {{ color: var(--down); }}
+.chart-delta.flat {{ color: var(--muted); }}
+.chart-readout {{ margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }}
+.chart-card svg {{ display: block; width: 100%; height: auto; }}
+.chart-card svg text {{ font-family: inherit; }}
 .axis {{ fill: var(--muted); font-size: 12px; }}
 .latest {{ fill: var(--text); font-size: 13px; font-weight: 600; }}
 .line {{ fill: none; stroke: var(--line); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }}
 .dot {{ fill: var(--line); stroke: var(--card); stroke-width: 1.2; }}
+.pt {{ cursor: pointer; }}
+.pt .hit {{ fill: transparent; }}
+.pt:hover .dot {{ r: 4.6px; }}
+.pt.selected .dot {{ fill: var(--text); stroke-width: 2; r: 5.4px; }}
 .grid {{ stroke: var(--grid); stroke-width: 1; stroke-dasharray: 3 4; }}
 .axis-line {{ stroke: var(--border); stroke-width: 1; }}
 .details {{
@@ -365,7 +386,6 @@ th {{ color: var(--muted); font-weight: 500; }}
 td.time {{ color: var(--muted); }}
 .empty {{ color: var(--muted); font-size: 12px; }}
 footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: center; }}
-{tab_css}
 </style>
 </head>
 <body>
@@ -373,14 +393,24 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
   <h1>绝区零 · 账号资产趋势</h1>
   <p class="meta">{meta}</p>
   <section class="cards">{cards}</section>
-  <section class="panel-card">
-    {''.join(inputs)}
-    <div class="tab-bar">{''.join(labels)}</div>
-    <div class="panels">{''.join(panels)}</div>
-  </section>
+  <section class="charts">{chart_sections}</section>
   {_table_html(record_list)}
   <footer>由 zzz-account-record 生成 · {generated_at} · 数据来源 snapshots.json（同一天只取最后一次有效值）</footer>
 </div>
+<script>
+document.querySelectorAll('.chart-card').forEach(function (card) {{
+  var svg = card.querySelector('svg');
+  var readout = card.querySelector('.chart-readout');
+  svg.addEventListener('click', function (ev) {{
+    var pt = ev.target.closest('.pt');
+    if (!pt) return;
+    svg.querySelectorAll('.pt.selected').forEach(function (el) {{ el.classList.remove('selected'); }});
+    pt.classList.add('selected');
+    var value = Number(pt.dataset.value);
+    readout.textContent = pt.dataset.day + '：' + value.toLocaleString('zh-CN');
+  }});
+}});
+</script>
 </body>
 </html>
 """
