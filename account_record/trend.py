@@ -17,6 +17,75 @@ TREND_POINTS: int = 7
 TREND_KEY: str = 'pulls'
 TREND_LABEL: str = '可抽次数'
 
+METRICS: tuple[tuple[str, str], ...] = (
+    ('pulls', '可抽次数'),
+    ('film', '菲林'),
+    ('tape', '母带'),
+    ('dinny', '丁尼'),
+    ('monthly_days', '月卡剩余天数'),
+)
+"""全部指标（键, 中文名），顺序即默认展示顺序。"""
+
+DEFAULT_ORDER: tuple[str, ...] = tuple(key for key, _ in METRICS)
+
+
+def metric_label(key: str) -> str:
+    """取指标中文名；未知键原样返回。"""
+    for metric_key, label in METRICS:
+        if metric_key == key:
+            return label
+    return key
+
+
+def normalize_order(order: object) -> list[str]:
+    """把外部传入的指标顺序整理成合法列表。
+
+    规则：只保留已知指标、去重、保持传入顺序；缺失的指标按默认顺序补在末尾。
+    传入非列表（缺失/损坏的配置）时直接返回默认顺序。
+    """
+    result: list[str] = []
+    if isinstance(order, (list, tuple)):
+        for key in order:
+            if isinstance(key, str) and key in DEFAULT_ORDER and key not in result:
+                result.append(key)
+    for key in DEFAULT_ORDER:
+        if key not in result:
+            result.append(key)
+    return result
+
+
+def normalize_hidden(hidden: object) -> list[str]:
+    """把外部传入的隐藏指标列表整理成合法列表（只留已知指标、去重）。"""
+    result: list[str] = []
+    if isinstance(hidden, (list, tuple, set, frozenset)):
+        for key in hidden:
+            if isinstance(key, str) and key in DEFAULT_ORDER and key not in result:
+                result.append(key)
+    return result
+
+
+def merge_visible_order(
+    order: Iterable[str],
+    hidden: Iterable[str],
+    visible_order: Iterable[str],
+) -> list[str]:
+    """只调整可见指标的先后时，把它们重新填回原顺序里可见指标占的槽位。
+
+    隐藏的指标保持原来的槽位不动；之后重新显示时还回到原来的位置附近。
+    """
+    hidden_set = set(hidden)
+    visible_iter = iter(visible_order)
+    merged: list[str] = []
+    for key in order:
+        if key in hidden_set:
+            merged.append(key)
+        else:
+            merged.append(next(visible_iter, key))
+    for key in visible_order:
+        if key not in merged:
+            merged.append(key)
+    return normalize_order(merged)
+
 
 def daily_series(records: Iterable[dict[str, Any]], key: str) -> list[tuple[str, int]]:
     """把快照按天聚合为 [(日期, 当天最后一条有效值)]，按日期升序。

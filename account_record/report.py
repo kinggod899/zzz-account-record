@@ -1,8 +1,9 @@
 """资产趋势的离线 HTML 报告。
 
-生成一份自包含的 ``trend.html``：不依赖网络、不引外部脚本（仅一段内联 JS 处理圆点点击读数），
-内嵌 CSS 与 SVG，深色/浅色主题随系统切换。5 个指标的折线图全部直接展示；
-点击任一圆点，该图标题栏右侧显示具体日期与数值。
+生成一份自包含的 ``trend.html``：不依赖网络、不引外部脚本（仅一段内联 JS 处理
+指标拖动排序、隐藏/显示与圆点点击读数），内嵌 CSS 与 SVG，深色/浅色主题随系统切换。
+每个指标一张正方形卡片，按网格排列；可拖动标题栏左侧的 ``⠿`` 调整顺序、点「隐藏」
+收起指标，改动记在浏览器 localStorage 里（「恢复默认」回到生成时的顺序与显隐）。
 默认落在插件数据目录 ``plugin_data/account_record/trend.html``，
 每次记录完自动重写；侧栏「资产趋势」页的「打开趋势报告」按钮会重新生成并用默认浏览器打开。
 """
@@ -11,16 +12,18 @@ from __future__ import annotations
 
 import datetime
 import html
+import json
 import math
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import trend
+from . import prefs, trend
 from .const import APP_ID
 
 REPORT_FILE_NAME: str = 'trend.html'
 MAX_TABLE_ROWS: int = 20
 MAX_REPORT_POINTS: int = 120
+STORAGE_KEY: str = 'zzz-account-record-trend-prefs'
 
 TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ('dinny', '丁尼'),
@@ -30,20 +33,14 @@ TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ('monthly_days', '月卡剩余天数'),
 )
 
-_METRIC_LABELS: dict[str, str] = {
-    'pulls': '可抽次数',
-    'film': '菲林',
-    'tape': '母带',
-    'dinny': '丁尼',
-    'monthly_days': '月卡剩余天数',
-}
+_METRIC_LABELS: dict[str, str] = dict(trend.METRICS)
 
-_CHART_W: int = 960
-_CHART_H: int = 340
-_PAD_LEFT: int = 78
+_CHART_W: int = 480
+_CHART_H: int = 360
+_PAD_LEFT: int = 64
 _PAD_RIGHT: int = 26
-_PAD_TOP: int = 28
-_PAD_BOTTOM: int = 44
+_PAD_TOP: int = 26
+_PAD_BOTTOM: int = 36
 
 
 def _axis_label(value: float, key: str) -> str:
@@ -74,8 +71,8 @@ def _nice_axis(values: list[int], integer_only: bool) -> tuple[float, float, lis
     if high == low:
         delta = max(1.0, abs(high) * 0.1)
         low, high = low - delta, high + delta
-    raw = (high - low) / 5
-    magnitude = 10 ** math.floor(math.log10(raw))
+    raw = (high - low) / 4
+    magnitude = 10 ** math.floor(math.log10(raw)) if raw > 0 else 1
     norm = raw / magnitude
     if norm <= 1:
         step = 1.0
@@ -107,7 +104,7 @@ def _nice_axis(values: list[int], integer_only: bool) -> tuple[float, float, lis
 
 
 def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
-    """把一个指标的按日序列画成内联 SVG 折线图。"""
+    """把一个指标的按日序列画成内联 SVG 折线图（视口接近 4:3，适配正方形卡片）。"""
     width, height = _CHART_W, _CHART_H
     left = _PAD_LEFT
     right = width - _PAD_RIGHT
@@ -118,7 +115,8 @@ def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
 
     if not items:
         return (
-            f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="暂无数据">'
+            f'<svg viewBox="0 0 {width} {height}" preserveAspectRatio="xMidYMid meet" '
+            'role="img" aria-label="暂无数据">'
             f'<text x="{width // 2}" y="{height // 2}" text-anchor="middle" class="axis">暂无数据</text></svg>'
         )
 
@@ -137,7 +135,8 @@ def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
         return bottom - ratio * plot_h
 
     parts: list[str] = [
-        f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{html.escape(_METRIC_LABELS.get(key, key))}趋势">'
+        f'<svg viewBox="0 0 {width} {height}" preserveAspectRatio="xMidYMid meet" role="img" '
+        f'aria-label="{html.escape(trend.metric_label(key))}趋势">'
     ]
 
     # 网格与 Y 轴
@@ -152,7 +151,7 @@ def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
         )
 
     # X 轴日期标签：首尾必出，中间按宽度抽样
-    max_labels = max(2, int(plot_w // 72))
+    max_labels = max(2, int(plot_w // 68))
     if count <= max_labels:
         label_indices = list(range(count))
     else:
@@ -162,7 +161,7 @@ def _svg_chart(items: list[tuple[str, int]], key: str) -> str:
         day = items[index][0]
         short = day[5:] if len(day) >= 10 else day
         parts.append(
-            f'<text x="{x_at(index):.1f}" y="{bottom + 24}" text-anchor="middle" class="axis">'
+            f'<text x="{x_at(index):.1f}" y="{bottom + 22}" text-anchor="middle" class="axis">'
             f'{html.escape(short)}</text>'
         )
 
@@ -215,26 +214,30 @@ def _delta_info(series: list[tuple[str, int]]) -> tuple[str, str]:
     return '较上次 持平', 'flat'
 
 
-def _summary_card(key: str, series: list[tuple[str, int]]) -> str:
+def _summary_card(key: str, series: list[tuple[str, int]], hidden: bool = False) -> str:
     label = _METRIC_LABELS.get(key, key)
+    hidden_class = ' is-hidden' if hidden else ''
     if not series:
         return (
-            f'<div class="card"><div class="card-label">{html.escape(label)}</div>'
+            f'<div class="card{hidden_class}" data-key="{key}">'
+            f'<div class="card-label">{html.escape(label)}</div>'
             '<div class="card-value">—</div><div class="card-delta flat">暂无记录</div></div>'
         )
     latest_day, latest_value = series[-1]
     delta_text, delta_class = _delta_info(series)
     return (
-        f'<div class="card"><div class="card-label">{html.escape(label)}</div>'
+        f'<div class="card{hidden_class}" data-key="{key}">'
+        f'<div class="card-label">{html.escape(label)}</div>'
         f'<div class="card-value">{_fmt_value(latest_value)}</div>'
         f'<div class="card-delta {delta_class}">{html.escape(delta_text)}</div>'
         f'<div class="card-day">{html.escape(latest_day)}</div></div>'
     )
 
 
-def _chart_section(key: str, series: list[tuple[str, int]]) -> str:
-    """单个指标的图表卡片：标题 + 最新值 + 较上次 + 点击读数 + SVG。"""
+def _chart_section(key: str, series: list[tuple[str, int]], hidden: bool = False) -> str:
+    """单个指标的正方形图表卡片：拖动柄 + 标题 + 隐藏按钮 + 最新值 + 读数 + SVG。"""
     label = _METRIC_LABELS.get(key, key)
+    hidden_class = ' is-hidden' if hidden else ''
     delta_text, delta_class = _delta_info(series)
     if series:
         latest_html = f'<span class="chart-latest">最新：{_fmt_value(series[-1][1])}</span>'
@@ -243,13 +246,15 @@ def _chart_section(key: str, series: list[tuple[str, int]]) -> str:
         latest_html = '<span class="chart-latest">—</span>'
         readout = '暂无数据'
     return (
-        f'<section class="chart-card" data-key="{key}">'
+        f'<section class="chart-card{hidden_class}" data-key="{key}">'
         '<div class="chart-head">'
+        '<span class="drag-handle" title="按住拖动调整顺序">⠿</span>'
         f'<span class="chart-title">{html.escape(label)}</span>'
-        f'{latest_html}'
-        f'<span class="chart-delta {delta_class}">{html.escape(delta_text)}</span>'
-        f'<span class="chart-readout">{html.escape(readout)}</span>'
+        '<button type="button" class="chart-hide" title="隐藏该指标">隐藏</button>'
         '</div>'
+        f'<div class="chart-summary">{latest_html}'
+        f'<span class="chart-delta {delta_class}">{html.escape(delta_text)}</span></div>'
+        f'<div class="chart-readout">{html.escape(readout)}</div>'
         f'{_svg_chart(series, key)}'
         '</section>'
     )
@@ -276,12 +281,25 @@ def _table_html(records: list[dict[str, Any]]) -> str:
     )
 
 
-def generate_report_html(records: Iterable[dict[str, Any]]) -> str:
-    """根据快照列表生成完整 HTML 报告字符串。"""
+def generate_report_html(
+    records: Iterable[dict[str, Any]],
+    order: Iterable[str] | None = None,
+    hidden: Iterable[str] | None = None,
+) -> str:
+    """根据快照列表生成完整 HTML 报告字符串。
+
+    Args:
+        records: 快照列表。
+        order: 指标展示顺序（缺省用默认顺序，缺失指标自动补在末尾）。
+        hidden: 默认隐藏的指标（页面里点「显示」可恢复）。
+    """
     record_list = [item for item in records if isinstance(item, dict)]
+    order_keys = trend.normalize_order(order)
+    hidden_list = trend.normalize_hidden(hidden)
+    hidden_set = set(hidden_list)
     series_by_key = {
         key: trend.daily_series(record_list, key)[-MAX_REPORT_POINTS:]
-        for key in _METRIC_LABELS
+        for key in order_keys
     }
 
     all_days = sorted({
@@ -301,10 +319,21 @@ def generate_report_html(records: Iterable[dict[str, Any]]) -> str:
     else:
         meta = '还没有快照记录，运行一次「账号资产记录」后这里会出现趋势。'
 
-    cards = ''.join(_summary_card(key, series_by_key[key]) for key in _METRIC_LABELS)
-    chart_sections = ''.join(
-        _chart_section(key, series_by_key[key]) for key in _METRIC_LABELS
+    cards = ''.join(
+        _summary_card(key, series_by_key[key], key in hidden_set)
+        for key in order_keys
     )
+    chart_sections = ''.join(
+        _chart_section(key, series_by_key[key], key in hidden_set)
+        for key in order_keys
+    )
+
+    embedded_order = json.dumps(order_keys, ensure_ascii=False)
+    embedded_hidden = json.dumps(
+        [key for key in order_keys if key in hidden_set],
+        ensure_ascii=False,
+    )
+    embedded_labels = json.dumps(_METRIC_LABELS, ensure_ascii=False)
 
     generated_at = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     return f"""<!DOCTYPE html>
@@ -333,7 +362,27 @@ body {{
 }}
 .wrap {{ max-width: 1020px; margin: 0 auto; }}
 h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
-.meta {{ margin: 0 0 20px; color: var(--muted); font-size: 13px; }}
+.meta {{ margin: 0 0 14px; color: var(--muted); font-size: 13px; }}
+.is-hidden {{ display: none !important; }}
+.order-bar {{
+  display: flex; align-items: center; gap: 10px; margin: 0 0 12px;
+  color: var(--muted); font-size: 12px;
+}}
+.ghost-btn {{
+  border: 1px solid var(--border); background: var(--card); color: var(--text);
+  border-radius: 999px; padding: 4px 12px; font-size: 12px; cursor: pointer;
+}}
+.ghost-btn:hover {{ border-color: var(--line); color: var(--line); }}
+#reset-prefs {{ margin-left: auto; }}
+.hidden-bar {{
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  margin: 0 0 12px; color: var(--muted); font-size: 12px;
+}}
+.hidden-chip {{
+  border: 1px dashed var(--border); background: var(--card); color: var(--text);
+  border-radius: 999px; padding: 4px 12px; font-size: 12px; cursor: pointer;
+}}
+.hidden-chip:hover {{ border-color: var(--line); color: var(--line); }}
 .cards {{
   display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
   gap: 12px; margin-bottom: 18px;
@@ -345,23 +394,43 @@ h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
 .card-label {{ color: var(--muted); font-size: 12px; }}
 .card-value {{ font-size: 24px; font-weight: 650; margin: 6px 0 2px; font-variant-numeric: tabular-nums; }}
 .card-delta {{ font-size: 12px; }}
-.card-delta.up {{ color: var(--up); }}
-.card-delta.down {{ color: var(--down); }}
-.card-delta.flat {{ color: var(--muted); }}
+.card-delta.up, .chart-delta.up {{ color: var(--up); }}
+.card-delta.down, .chart-delta.down {{ color: var(--down); }}
+.card-delta.flat, .chart-delta.flat {{ color: var(--muted); }}
 .card-day {{ color: var(--muted); font-size: 11px; margin-top: 4px; }}
+.charts {{
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}}
 .chart-card {{
   background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-  padding: 14px 16px 10px; margin-bottom: 14px;
+  padding: 12px 14px 8px; display: flex; flex-direction: column;
+  aspect-ratio: 1 / 1; min-width: 0; overflow: hidden;
+  transition: box-shadow .15s, opacity .15s;
 }}
-.chart-head {{ display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }}
+.chart-card.dragging {{ opacity: .45; box-shadow: 0 0 0 2px var(--line) inset; }}
+.chart-head {{ display: flex; align-items: center; gap: 6px; }}
+.chart-summary {{ display: flex; align-items: baseline; gap: 8px; margin-top: 2px; }}
+.chart-readout {{ font-size: 12px; color: var(--muted); margin-top: 2px; min-height: 16px; font-variant-numeric: tabular-nums; }}
+.drag-handle {{
+  cursor: grab; color: var(--muted); font-size: 15px; line-height: 1;
+  padding: 2px 4px; border-radius: 4px; user-select: none;
+}}
+.drag-handle:hover {{ background: var(--grid); color: var(--text); }}
+.drag-handle:active {{ cursor: grabbing; }}
 .chart-title {{ font-size: 15px; font-weight: 600; }}
-.chart-latest {{ font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }}
+.chart-hide {{
+  margin-left: auto; border: 1px solid transparent; background: transparent;
+  color: var(--muted); font-size: 12px; border-radius: 999px;
+  padding: 2px 8px; cursor: pointer;
+}}
+.chart-hide:hover {{ border-color: var(--border); color: var(--text); background: var(--grid); }}
+.chart-latest {{ font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }}
 .chart-delta {{ font-size: 12px; }}
-.chart-delta.up {{ color: var(--up); }}
-.chart-delta.down {{ color: var(--down); }}
-.chart-delta.flat {{ color: var(--muted); }}
-.chart-readout {{ margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }}
-.chart-card svg {{ display: block; width: 100%; height: auto; }}
+.chart-card svg {{
+  flex: 1 1 auto; min-height: 0; width: 100%; height: 100%;
+  display: block; margin-top: 4px;
+}}
 .chart-card svg text {{ font-family: inherit; }}
 .axis {{ fill: var(--muted); font-size: 12px; }}
 .latest {{ fill: var(--text); font-size: 13px; font-weight: 600; }}
@@ -392,24 +461,226 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
 <div class="wrap">
   <h1>绝区零 · 账号资产趋势</h1>
   <p class="meta">{meta}</p>
+  <div class="order-bar">
+    <span>拖动图表卡片左上角的 ⠿ 可调整顺序；点卡片上的「隐藏」可收起指标；改动会记在这个浏览器里。</span>
+    <button type="button" class="ghost-btn" id="reset-prefs" hidden>恢复默认</button>
+  </div>
+  <div class="hidden-bar" id="hidden-bar" hidden></div>
   <section class="cards">{cards}</section>
   <section class="charts">{chart_sections}</section>
   {_table_html(record_list)}
   <footer>由 zzz-account-record 生成 · {generated_at} · 数据来源 snapshots.json（同一天只取最后一次有效值）</footer>
 </div>
 <script>
-document.querySelectorAll('.chart-card').forEach(function (card) {{
-  var svg = card.querySelector('svg');
-  var readout = card.querySelector('.chart-readout');
-  svg.addEventListener('click', function (ev) {{
-    var pt = ev.target.closest('.pt');
-    if (!pt) return;
-    svg.querySelectorAll('.pt.selected').forEach(function (el) {{ el.classList.remove('selected'); }});
-    pt.classList.add('selected');
-    var value = Number(pt.dataset.value);
-    readout.textContent = pt.dataset.day + '：' + value.toLocaleString('zh-CN');
+(function () {{
+  var LABELS = {embedded_labels};
+  var DEFAULT_ORDER = {embedded_order};
+  var DEFAULT_HIDDEN = {embedded_hidden};
+  var STORAGE_KEY = '{STORAGE_KEY}';
+  var chartsEl = document.querySelector('.charts');
+  var cardsEl = document.querySelector('.cards');
+  var hiddenBar = document.getElementById('hidden-bar');
+  var resetBtn = document.getElementById('reset-prefs');
+  var dragItem = null;
+
+  function children(container) {{
+    return Array.prototype.filter.call(container.children, function (el) {{
+      return el.dataset && el.dataset.key;
+    }});
+  }}
+  function panelEl(container, key) {{
+    return container.querySelector('[data-key="' + key + '"]');
+  }}
+  function normalizeOrder(order) {{
+    var result = [];
+    if (Array.isArray(order)) {{
+      order.forEach(function (key) {{
+        if (Object.prototype.hasOwnProperty.call(LABELS, key) && result.indexOf(key) < 0) result.push(key);
+      }});
+    }}
+    DEFAULT_ORDER.forEach(function (key) {{ if (result.indexOf(key) < 0) result.push(key); }});
+    return result;
+  }}
+  function normalizeHidden(hidden) {{
+    var result = [];
+    if (Array.isArray(hidden)) {{
+      hidden.forEach(function (key) {{
+        if (Object.prototype.hasOwnProperty.call(LABELS, key) && result.indexOf(key) < 0) result.push(key);
+      }});
+    }}
+    return result;
+  }}
+  function defaultState() {{
+    return {{ order: DEFAULT_ORDER.slice(), hidden: DEFAULT_HIDDEN.slice() }};
+  }}
+  function loadState() {{
+    try {{
+      var raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {{
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {{
+          return {{ order: normalizeOrder(parsed.order), hidden: normalizeHidden(parsed.hidden) }};
+        }}
+      }}
+    }} catch (e) {{}}
+    return defaultState();
+  }}
+  var state = loadState();
+  function saveState() {{
+    try {{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }} catch (e) {{}}
+  }}
+
+  function renderHiddenBar() {{
+    hiddenBar.textContent = '';
+    var hiddenKeys = state.order.filter(function (key) {{
+      return state.hidden.indexOf(key) >= 0;
+    }});
+    hiddenBar.hidden = hiddenKeys.length === 0;
+    if (!hiddenKeys.length) return;
+    var label = document.createElement('span');
+    label.textContent = '已隐藏：';
+    hiddenBar.appendChild(label);
+    hiddenKeys.forEach(function (key) {{
+      var chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'hidden-chip';
+      chip.textContent = '显示「' + LABELS[key] + '」';
+      chip.addEventListener('click', function () {{
+        state.hidden = state.hidden.filter(function (k) {{ return k !== key; }});
+        applyState();
+        saveState();
+      }});
+      hiddenBar.appendChild(chip);
+    }});
+  }}
+
+  function updateReset() {{
+    var changed = JSON.stringify(state) !== JSON.stringify({{ order: DEFAULT_ORDER, hidden: DEFAULT_HIDDEN }});
+    resetBtn.hidden = !changed;
+  }}
+
+  function applyState() {{
+    state.order.forEach(function (key) {{
+      var card = panelEl(cardsEl, key);
+      if (card) cardsEl.appendChild(card);
+      var tile = panelEl(chartsEl, key);
+      if (tile) chartsEl.appendChild(tile);
+    }});
+    state.order.forEach(function (key) {{
+      var hidden = state.hidden.indexOf(key) >= 0;
+      [cardsEl, chartsEl].forEach(function (container) {{
+        var el = panelEl(container, key);
+        if (el) el.classList.toggle('is-hidden', hidden);
+      }});
+    }});
+    renderHiddenBar();
+    updateReset();
+  }}
+
+  Array.prototype.forEach.call(document.querySelectorAll('.chart-hide'), function (btn) {{
+    btn.addEventListener('click', function () {{
+      var card = btn.closest('.chart-card');
+      if (!card) return;
+      var key = card.dataset.key;
+      if (state.hidden.indexOf(key) < 0) state.hidden.push(key);
+      applyState();
+      saveState();
+    }});
   }});
-}});
+
+  resetBtn.addEventListener('click', function () {{
+    state = defaultState();
+    applyState();
+    try {{ localStorage.removeItem(STORAGE_KEY); }} catch (e) {{}}
+  }});
+
+  Array.prototype.forEach.call(document.querySelectorAll('.chart-card'), function (card) {{
+    var handle = card.querySelector('.drag-handle');
+    if (!handle) return;
+    handle.addEventListener('mousedown', function () {{
+      card.setAttribute('draggable', 'true');
+    }});
+    handle.addEventListener('mouseup', function () {{
+      if (!dragItem) card.removeAttribute('draggable');
+    }});
+  }});
+
+  function insertTarget(x, y) {{
+    var els = children(chartsEl).filter(function (el) {{ return el !== dragItem; }});
+    var best = null, bestDist = Infinity, after = false;
+    els.forEach(function (el) {{
+      var r = el.getBoundingClientRect();
+      var cx = r.left + r.width / 2;
+      var cy = r.top + r.height / 2;
+      var dx = x - cx, dy = y - cy;
+      var dist = dx * dx + dy * dy;
+      if (dist < bestDist) {{
+        bestDist = dist;
+        best = el;
+        after = (y > cy) || (Math.abs(y - cy) <= r.height / 3 && x > cx);
+      }}
+    }});
+    return {{ el: best, after: after }};
+  }}
+
+  chartsEl.addEventListener('dragstart', function (ev) {{
+    var card = ev.target.closest ? ev.target.closest('.chart-card') : null;
+    if (!card) return;
+    dragItem = card;
+    card.classList.add('dragging');
+    ev.dataTransfer.effectAllowed = 'move';
+    try {{ ev.dataTransfer.setData('text/plain', card.dataset.key); }} catch (e) {{}}
+  }});
+
+  chartsEl.addEventListener('dragover', function (ev) {{
+    if (!dragItem) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = 'move';
+    var target = insertTarget(ev.clientX, ev.clientY);
+    if (!target.el) return;
+    if (target.after) {{
+      if (target.el.nextElementSibling !== dragItem) {{
+        chartsEl.insertBefore(dragItem, target.el.nextElementSibling);
+      }}
+    }} else if (target.el.previousElementSibling !== dragItem) {{
+      chartsEl.insertBefore(dragItem, target.el);
+    }}
+  }});
+
+  chartsEl.addEventListener('drop', function (ev) {{
+    if (dragItem) ev.preventDefault();
+  }});
+
+  chartsEl.addEventListener('dragend', function (ev) {{
+    var card = ev.target.closest ? ev.target.closest('.chart-card') : null;
+    if (card) {{
+      card.classList.remove('dragging');
+      card.removeAttribute('draggable');
+    }}
+    if (!dragItem) return;
+    dragItem = null;
+    state.order = children(chartsEl).map(function (el) {{ return el.dataset.key; }});
+    applyState();
+    saveState();
+  }});
+
+  // 圆点点击读数
+  Array.prototype.forEach.call(document.querySelectorAll('.chart-card'), function (card) {{
+    var svg = card.querySelector('svg');
+    var readout = card.querySelector('.chart-readout');
+    if (!svg || !readout) return;
+    svg.addEventListener('click', function (ev) {{
+      var pt = ev.target.closest('.pt');
+      if (!pt) return;
+      svg.querySelectorAll('.pt.selected').forEach(function (el) {{ el.classList.remove('selected'); }});
+      pt.classList.add('selected');
+      var value = Number(pt.dataset.value);
+      readout.textContent = pt.dataset.day + '：' + value.toLocaleString('zh-CN');
+    }});
+  }});
+
+  applyState();
+}})();
 </script>
 </body>
 </html>
@@ -417,14 +688,15 @@ document.querySelectorAll('.chart-card').forEach(function (card) {{
 
 
 def write_report(ctx) -> Path | None:
-    """读取当前账号的快照并写出 trend.html；失败返回 None（不抛异常打断主流程）。"""
+    """读取当前账号的快照与展示偏好并写出 trend.html；失败返回 None（不抛异常打断主流程）。"""
     from one_dragon.utils.log_utils import log
 
     from . import history
 
     try:
         records = history.load_snapshots(ctx)
-        html_text = generate_report_html(records)
+        order, hidden = prefs.load_prefs(ctx)
+        html_text = generate_report_html(records, order, hidden)
         path = ctx.get_plugin_data_dir(APP_ID) / REPORT_FILE_NAME
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(html_text, encoding='utf-8')

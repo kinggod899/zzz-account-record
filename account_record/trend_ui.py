@@ -1,8 +1,8 @@
 """资产趋势界面：把 snapshots.json 画成折线图。
 
 * ``TrendChart``：纯 QPainter 画的折线图控件（不依赖 QtCharts），跟随深浅主题；
-* ``AssetTrendPanel``：依次展示全部指标（可抽次数 / 菲林 / 母带 / 丁尼 / 月卡剩余天数），
-  每个指标一张折线图 + 最新值 + 较上次变化；
+* ``AssetTrendPanel``：每个指标一个正方形小方块，按网格排列；可拖动方块标题左侧的
+  ``⠿`` 调整顺序，也可逐个隐藏 / 重新显示，偏好存在 plugin_data 下，离线报告同步使用；
 * ``AssetTrendInterface``：一条龙侧栏页面，由 sidebar.py 挂到主窗口。
 """
 
@@ -12,33 +12,28 @@ import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
     FluentIcon,
     PushButton,
     StrongBodyLabel,
+    TransparentPushButton,
     isDarkTheme,
 )
 
 from one_dragon.utils.log_utils import log
 from one_dragon_qt.widgets.vertical_scroll_interface import VerticalScrollInterface
 
-from . import history, report, trend
+from . import history, prefs, report, trend
 
 NAV_TEXT = '资产趋势'
 OBJECT_NAME = 'account_record_trend_interface'
-CHART_MIN_HEIGHT = 230
+CHART_MIN_HEIGHT = 140
 MAX_CHART_POINTS = 90
 """每个图最多画最近多少天，避免几百个点挤成一团。"""
 
-METRICS: tuple[tuple[str, str], ...] = (
-    ('pulls', '可抽次数'),
-    ('film', '菲林'),
-    ('tape', '母带'),
-    ('dinny', '丁尼'),
-    ('monthly_days', '月卡剩余天数'),
-)
+METRICS: tuple[tuple[str, str], ...] = trend.METRICS
 
 
 def _palette() -> dict[str, QColor]:
@@ -112,18 +107,20 @@ class TrendChart(QWidget):
     点击图上任意位置会选中最近的数据点，画出竖向参考线和带具体日期/数值的标签。
     """
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, framed: bool = True) -> None:
         super().__init__(parent)
         self._points: list[tuple[str, int]] = []
         self._coords: list[QPointF] = []
         self._selected: int | None = None
         self._key: str = trend.TREND_KEY
+        self._framed: bool = framed
         self.setMinimumHeight(CHART_MIN_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_points(self, points: list[tuple[str, int]], key: str) -> None:
         self._points = points
+        self._key = key
         self._selected = None
         self.update()
 
@@ -143,20 +140,21 @@ class TrendChart(QWidget):
 
         outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         self._coords = []
-        painter.setPen(QPen(pal['border'], 1))
-        painter.setBrush(pal['bg'])
-        painter.drawRoundedRect(outer, 10, 10)
+        if self._framed:
+            painter.setPen(QPen(pal['border'], 1))
+            painter.setBrush(pal['bg'])
+            painter.drawRoundedRect(outer, 10, 10)
 
         base_font = self.font()
         base_font.setPointSizeF(max(8.0, base_font.pointSizeF() - 1))
         painter.setFont(base_font)
 
-        inner = outer.adjusted(16, 14, -16, -10)
+        inner = outer.adjusted(12, 12, -12, -8) if self._framed else outer.adjusted(2, 2, -2, -2)
         if not self._points:
             painter.setPen(pal['text'])
             painter.drawText(
                 inner,
-                Qt.AlignmentFlag.AlignCenter,
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
                 '暂无数据：运行一次「账号资产记录」后这里会出现趋势',
             )
             painter.end()
@@ -168,8 +166,13 @@ class TrendChart(QWidget):
 
         metrics = painter.fontMetrics()
         y_labels = [_format_axis(tick, self._key) for tick in tick_values]
-        left = 14 + max(metrics.horizontalAdvance(text) for text in y_labels) + 10
-        plot = QRectF(inner.left() + left, inner.top(), max(10.0, inner.width() - left), max(10.0, inner.height() - 28))
+        left = 8 + max(metrics.horizontalAdvance(text) for text in y_labels) + 8
+        plot = QRectF(
+            inner.left() + left,
+            inner.top(),
+            max(10.0, inner.width() - left - 22),
+            max(10.0, inner.height() - 24),
+        )
 
         # 横向网格 + Y 轴刻度
         last_index = len(tick_values) - 1
@@ -180,7 +183,7 @@ class TrendChart(QWidget):
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             painter.setPen(pal['text'])
             painter.drawText(
-                QRectF(inner.left(), y - 9, left - 8, 18),
+                QRectF(inner.left(), y - 9, left - 6, 18),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 y_labels[index],
             )
@@ -197,7 +200,7 @@ class TrendChart(QWidget):
             return plot.bottom() - ratio * plot.height()
 
         # X 轴日期标签：按宽度挑间隔，首尾一定显示
-        max_labels = max(2, int(plot.width() // 64))
+        max_labels = max(2, int(plot.width() // 58))
         if count <= max_labels:
             label_indices = set(range(count))
         else:
@@ -209,7 +212,7 @@ class TrendChart(QWidget):
             short = day[5:] if len(day) >= 10 else day
             x = x_at(index)
             painter.drawText(
-                QRectF(x - 30, plot.bottom() + 5, 60, 18),
+                QRectF(x - 28, plot.bottom() + 4, 56, 18),
                 Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
                 short,
             )
@@ -276,7 +279,7 @@ class TrendChart(QWidget):
             latest_text = _format_value(values[-1])
             text_width = metrics.horizontalAdvance(latest_text) + 8
             label_x = min(max(latest.x() - text_width / 2, plot.left()), plot.right() - text_width)
-            label_y = max(plot.top() - 12, latest.y() - 24)
+            label_y = max(plot.top() - 10, latest.y() - 22)
             painter.setPen(pal['strong'])
             painter.drawText(
                 QRectF(label_x, label_y, text_width, 18),
@@ -286,8 +289,137 @@ class TrendChart(QWidget):
         painter.end()
 
 
+class _TileFrame(QWidget):
+    """正方形方块底板：画圆角背景与边框，深浅主题取自 _palette。"""
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pal = _palette()
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(pal['border'], 1))
+        painter.setBrush(pal['bg'])
+        painter.drawRoundedRect(rect, 10, 10)
+        painter.end()
+
+
+class _DragHandle(QLabel):
+    """方块标题左侧的 ``⠿`` 拖动手柄：按住拖动即可调整顺序。"""
+
+    def __init__(self, panel: 'AssetTrendPanel', key: str, parent: QWidget | None = None) -> None:
+        super().__init__('⠿', parent)
+        self._panel = panel
+        self._key = key
+        self._press_pos = None
+        self._dragging = False
+        self.setToolTip('按住拖动调整顺序')
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setContentsMargins(0, 0, 2, 0)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.globalPosition().toPoint()
+            self._dragging = False
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if self._press_pos is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        pos = event.globalPosition().toPoint()
+        if not self._dragging:
+            if (pos - self._press_pos).manhattanLength() < QApplication.startDragDistance():
+                return
+            self._dragging = True
+        self._panel.move_dragged_to(self._key, pos)
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if self._press_pos is not None and event.button() == Qt.MouseButton.LeftButton:
+            was_dragging = self._dragging
+            self._press_pos = None
+            self._dragging = False
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            if was_dragging:
+                self._panel.finish_drag()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class _TileGrid(QWidget):
+    """正方形小方块的手动网格：按宽度自动决定列数，方块保持 1:1。"""
+
+    GAP = 14
+    MIN_SIDE = 260
+    MAX_SIDE = 420
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._tiles: dict[str, QWidget] = {}
+        self._order: list[str] = []
+        self._hidden: set[str] = set()
+        self._cols: int = 1
+        self._cell: int = 0
+        self._side: int = 0
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_tiles(self, tiles: dict[str, QWidget]) -> None:
+        self._tiles = tiles
+        self._reflow()
+
+    def set_layout(self, order: list[str], hidden: set[str]) -> None:
+        self._order = list(order)
+        self._hidden = set(hidden)
+        self._reflow()
+
+    def slot_at(self, global_pos) -> int | None:
+        """全局坐标落在网格的第几个槽位（按行优先）；还没排版时返回 None。"""
+        if self._cell <= 0:
+            return None
+        pos = self.mapFromGlobal(global_pos)
+        col = max(0, min(self._cols - 1, int(pos.x() // self._cell)))
+        row = max(0, int(pos.y() // self._cell))
+        return row * self._cols + col
+
+    def _visible_keys(self) -> list[str]:
+        return [key for key in self._order if key in self._tiles and key not in self._hidden]
+
+    def _reflow(self) -> None:
+        width = max(1, self.width())
+        keys = self._visible_keys()
+        visible = set(keys)
+        for key, tile in self._tiles.items():
+            tile.setVisible(key in visible)
+        if not keys:
+            self._cols, self._cell, self._side = 1, 0, 0
+            self.setFixedHeight(0)
+            return
+
+        cols = max(1, (width + self.GAP) // (self.MIN_SIDE + self.GAP))
+        cols = min(cols, len(keys))
+        side = min(self.MAX_SIDE, (width - self.GAP * (cols - 1)) // cols)
+        side = max(200, side)
+        self._cols, self._side, self._cell = cols, side, side + self.GAP
+
+        for index, key in enumerate(keys):
+            row, col = divmod(index, cols)
+            tile = self._tiles[key]
+            tile.setFixedSize(side, side)
+            tile.move(col * self._cell, row * self._cell)
+
+        rows = (len(keys) + cols - 1) // cols
+        self.setFixedHeight(rows * side + (rows - 1) * self.GAP)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().resizeEvent(event)
+        self._reflow()
+
+
 class AssetTrendPanel(QWidget):
-    """侧栏页面的内容：标题、全部指标的折线图（每项带最新值与较上次变化）。"""
+    """侧栏页面内容：标题与工具条、正方形指标方块网格、页脚。"""
 
     def __init__(self, ctx, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -296,19 +428,31 @@ class AssetTrendPanel(QWidget):
         self._charts: dict[str, TrendChart] = {}
         self._latest_labels: dict[str, StrongBodyLabel] = {}
         self._delta_labels: dict[str, CaptionLabel] = {}
+        self._tiles: dict[str, QWidget] = {}
+        try:
+            order, hidden = prefs.load_prefs(ctx)
+        except Exception:
+            log.warning('资产趋势：读取展示偏好失败，按默认处理', exc_info=True)
+            order, hidden = list(trend.DEFAULT_ORDER), []
+        self._order: list[str] = trend.normalize_order(order)
+        self._hidden: set[str] = set(trend.normalize_hidden(hidden))
         self._build_ui()
         self.refresh()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(14)
+        layout.setSpacing(10)
 
         header = QHBoxLayout()
         header.setSpacing(8)
         title = StrongBodyLabel('资产趋势', self)
         header.addWidget(title)
         header.addStretch(1)
+        self.reset_button = TransparentPushButton('恢复默认', self)
+        self.reset_button.setToolTip('恢复默认顺序并显示全部指标')
+        self.reset_button.clicked.connect(self.reset_prefs)
+        header.addWidget(self.reset_button)
         self.refresh_button = PushButton('刷新', self)
         self.refresh_button.clicked.connect(self.refresh)
         header.addWidget(self.refresh_button)
@@ -319,38 +463,140 @@ class AssetTrendPanel(QWidget):
 
         self.hint_label = CaptionLabel(
             '数据来自 plugin_data/account_record/snapshots.json；同一天多次记录只取最后一次有效值。'
-            '点击图上任意位置可查看当天具体数值；「打开趋势报告」会生成离线 HTML 并用默认浏览器打开。',
+            '拖动方块标题左侧的 ⠿ 调整顺序，点「隐藏」收起指标；顺序与显隐会同步到离线报告。'
+            '点击图上任意位置可查看当天具体数值。',
             self,
         )
         self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
 
+        self.hidden_bar = QWidget(self)
+        self._hidden_layout = QHBoxLayout(self.hidden_bar)
+        self._hidden_layout.setContentsMargins(0, 0, 0, 0)
+        self._hidden_layout.setSpacing(6)
+        self.hidden_bar.setVisible(False)
+        layout.addWidget(self.hidden_bar)
+
+        self._grid = _TileGrid(self)
         for key, label in METRICS:
-            section = QWidget(self)
-            section_layout = QVBoxLayout(section)
-            section_layout.setContentsMargins(0, 0, 0, 0)
-            section_layout.setSpacing(4)
-
-            row = QHBoxLayout()
-            row.setSpacing(8)
-            row.addWidget(StrongBodyLabel(label, section))
-            row.addStretch(1)
-            latest = StrongBodyLabel('', section)
-            row.addWidget(latest)
-            delta = CaptionLabel('', section)
-            row.addWidget(delta)
-            section_layout.addLayout(row)
-
-            chart = TrendChart(section)
-            section_layout.addWidget(chart)
-            layout.addWidget(section)
-
-            self._charts[key] = chart
-            self._latest_labels[key] = latest
-            self._delta_labels[key] = delta
+            self._tiles[key] = self._build_tile(key, label)
+        self._grid.set_tiles(self._tiles)
+        layout.addWidget(self._grid)
 
         self.footer_label = CaptionLabel('', self)
         layout.addWidget(self.footer_label)
+        layout.addStretch(1)
+
+        self._apply_layout()
+
+    def _build_tile(self, key: str, label: str) -> QWidget:
+        tile = _TileFrame(self._grid)
+        tile_layout = QVBoxLayout(tile)
+        tile_layout.setContentsMargins(10, 6, 10, 8)
+        tile_layout.setSpacing(2)
+
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        handle = _DragHandle(self, key, tile)
+        top.addWidget(handle)
+        top.addWidget(StrongBodyLabel(label, tile))
+        top.addStretch(1)
+        hide_button = TransparentPushButton('隐藏', tile)
+        hide_button.setToolTip('隐藏这个指标，可在顶部重新显示')
+        hide_button.clicked.connect(lambda checked=False, k=key: self.hide_metric(k))
+        top.addWidget(hide_button)
+        tile_layout.addLayout(top)
+
+        info = QHBoxLayout()
+        info.setSpacing(6)
+        latest = StrongBodyLabel('', tile)
+        info.addWidget(latest)
+        delta = CaptionLabel('', tile)
+        info.addWidget(delta)
+        info.addStretch(1)
+        tile_layout.addLayout(info)
+
+        chart = TrendChart(tile, framed=False)
+        tile_layout.addWidget(chart, 1)
+
+        self._charts[key] = chart
+        self._latest_labels[key] = latest
+        self._delta_labels[key] = delta
+        return tile
+
+    # ---------- 顺序与显隐 ----------
+
+    def _apply_layout(self) -> None:
+        """把当前顺序与隐藏集合同步到网格和「已隐藏」工具条。"""
+        self._grid.set_layout(self._order, self._hidden)
+        self._rebuild_hidden_bar()
+
+    def _rebuild_hidden_bar(self) -> None:
+        while self._hidden_layout.count():
+            item = self._hidden_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        hidden_keys = [key for key in self._order if key in self._hidden]
+        if not hidden_keys:
+            self.hidden_bar.setVisible(False)
+            return
+        self._hidden_layout.addWidget(CaptionLabel('已隐藏：', self.hidden_bar))
+        for key in hidden_keys:
+            button = TransparentPushButton(f'显示「{trend.metric_label(key)}」', self.hidden_bar)
+            button.clicked.connect(lambda checked=False, k=key: self.show_metric(k))
+            self._hidden_layout.addWidget(button)
+        self._hidden_layout.addStretch(1)
+        self.hidden_bar.setVisible(True)
+
+    def _persist(self) -> None:
+        """保存顺序与显隐，并重写离线报告。"""
+        hidden_in_order = [key for key in self._order if key in self._hidden]
+        self._order, saved_hidden = prefs.save_prefs(self.ctx, self._order, hidden_in_order)
+        self._hidden = set(saved_hidden)
+        try:
+            report.write_report(self.ctx)
+        except Exception:
+            log.warning('资产趋势：偏好变更后重写报告失败', exc_info=True)
+
+    def hide_metric(self, key: str) -> None:
+        if key in self._hidden:
+            return
+        self._hidden.add(key)
+        self._apply_layout()
+        self._persist()
+
+    def show_metric(self, key: str) -> None:
+        if key not in self._hidden:
+            return
+        self._hidden.discard(key)
+        self._apply_layout()
+        self._persist()
+
+    def reset_prefs(self) -> None:
+        self._order = list(trend.DEFAULT_ORDER)
+        self._hidden = set()
+        self._apply_layout()
+        self._persist()
+
+    def move_dragged_to(self, key: str, global_pos) -> None:
+        """拖动过程中把 key 移到指针所在槽位。"""
+        visible = [k for k in self._order if k not in self._hidden]
+        if key not in visible:
+            return
+        slot = self._grid.slot_at(global_pos)
+        if slot is None:
+            return
+        target = max(0, min(len(visible) - 1, slot))
+        current = visible.index(key)
+        if target == current:
+            return
+        visible.insert(target, visible.pop(current))
+        self._order = trend.merge_visible_order(self._order, self._hidden, visible)
+        self._apply_layout()
+
+    def finish_drag(self) -> None:
+        self._persist()
 
     # ---------- 数据 ----------
 
