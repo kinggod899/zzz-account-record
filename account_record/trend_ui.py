@@ -44,7 +44,7 @@ from . import history, prefs, report, trend
 NAV_TEXT = '资产趋势'
 OBJECT_NAME = 'account_record_trend_interface'
 CHART_MIN_HEIGHT = 140
-MAX_CHART_POINTS = 90
+MAX_CHART_POINTS = 366
 """每个图最多画最近多少天，避免几百个点挤成一团。"""
 
 METRICS: tuple[tuple[str, str], ...] = trend.METRICS
@@ -349,16 +349,97 @@ class TrendChart(QWidget):
         painter.end()
 
 
+class _SizeGrip(QWidget):
+    """方块右下角的缩放手柄：按住拖动调整这个方块的大小，双击恢复 100%。"""
+
+    SIDE: int = 18
+
+    def __init__(self, panel: 'AssetTrendPanel', key: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._panel = panel
+        self._key = key
+        self._press_global = None
+        self._start_scale = trend.SIZE_DEFAULT
+        self._base_side = 200.0
+        self._dragged = False
+        self.setFixedSize(self.SIDE, self.SIDE)
+        self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        self.setToolTip('按住拖动调整这个方块的大小，双击恢复 100%')
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor('#8f8f8f' if isDarkTheme() else '#9a9a9a')
+        painter.setPen(QPen(color, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        w = float(self.SIDE)
+        for offset in (0.0, 5.0, 10.0):
+            painter.drawLine(QPointF(w - 3 - offset, w - 3), QPointF(w - 3, w - 3 - offset))
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_global = event.globalPosition().toPoint()
+            self._start_scale = self._panel.tile_scale(self._key)
+            parent = self.parentWidget()
+            self._base_side = float(max(120, parent.width() if parent is not None else 200))
+            self._dragged = False
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if self._press_global is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        pos = event.globalPosition().toPoint()
+        delta = ((pos.x() - self._press_global.x()) + (pos.y() - self._press_global.y())) / 2.0
+        self._dragged = True
+        self._panel.preview_size(self._key, self._start_scale + delta / self._base_side)
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if self._press_global is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._press_global = None
+            if self._dragged:
+                self._dragged = False
+                self._panel.commit_size()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._panel.preview_size(self._key, trend.SIZE_DEFAULT)
+            self._panel.commit_size()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class _TileFrame(QWidget):
     """正方形方块底板：画圆角背景与边框，颜色与圆角取自 _palette(style)。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._style: dict = dict(trend.DEFAULT_STYLE)
+        self._grip: QWidget | None = None
 
     def set_style(self, style: dict) -> None:
         self._style = trend.normalize_style(style)
         self.update()
+
+    def set_grip(self, grip: QWidget) -> None:
+        self._grip = grip
+        self._place_grip()
+
+    def _place_grip(self) -> None:
+        if self._grip is None:
+            return
+        self._grip.move(max(0, self.width() - self._grip.width() - 4), max(0, self.height() - self._grip.height() - 4))
+        self._grip.raise_()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().resizeEvent(event)
+        self._place_grip()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         painter = QPainter(self)
@@ -419,27 +500,33 @@ class _DragHandle(QLabel):
 
 
 class _TileGrid(QWidget):
-    """正方形小方块的手动网格：按宽度自动决定列数，方块保持 1:1。"""
+    """正方形小方块的手动网格：按宽度自动决定列数，方块保持 1:1；每个指标可单独放大/缩小。"""
 
     GAP = 14
     MIN_SIDE = 260
     MAX_SIDE = 420
-    MAX_SIDE_FIXED = 560
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._tiles: dict[str, QWidget] = {}
         self._order: list[str] = []
         self._hidden: set[str] = set()
-        self._cols: int = 1
-        self._cell: int = 0
-        self._side: int = 0
         self._columns: int = 0
+        self._sizes: dict[str, float] = trend.default_sizes()
+        self._cols: int = 1
+        self._side: int = 0
+        self._cell: int = 0
+        self._rects: dict[str, tuple[int, int, int]] = {}
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def set_columns(self, columns: int) -> None:
         """固定每行列数；0 表示按宽度自动。"""
         self._columns = max(0, int(columns))
+        self._reflow()
+
+    def set_sizes(self, sizes: dict[str, float]) -> None:
+        """每个指标的边长倍率（键 -> 0.6–2.0）。"""
+        self._sizes = trend.normalize_sizes(sizes)
         self._reflow()
 
     def set_tiles(self, tiles: dict[str, QWidget]) -> None:
@@ -452,16 +539,35 @@ class _TileGrid(QWidget):
         self._reflow()
 
     def slot_at(self, global_pos) -> int | None:
-        """全局坐标落在网格的第几个槽位（按行优先）；还没排版时返回 None。"""
-        if self._cell <= 0:
+        """全局坐标最接近哪个可见方块的槽位（按顺序下标）；还没排版时返回 None。"""
+        keys = self._visible_keys()
+        if not keys or not self._rects:
             return None
         pos = self.mapFromGlobal(global_pos)
-        col = max(0, min(self._cols - 1, int(pos.x() // self._cell)))
-        row = max(0, int(pos.y() // self._cell))
-        return row * self._cols + col
+        best_index: int | None = None
+        best_dist = float('inf')
+        for index, key in enumerate(keys):
+            rect = self._rects.get(key)
+            if rect is None:
+                continue
+            x, y, side = rect
+            cx, cy = x + side / 2, y + side / 2
+            dist = (pos.x() - cx) ** 2 + (pos.y() - cy) ** 2
+            if dist < best_dist:
+                best_dist = dist
+                best_index = index
+        return best_index
 
     def _visible_keys(self) -> list[str]:
         return [key for key in self._order if key in self._tiles and key not in self._hidden]
+
+    def _base_side(self, width: int, cols: int) -> int:
+        """单个「标准」方块的基准边长；单列时铺满整行宽度。"""
+        if cols <= 1:
+            return width
+        if self._columns > 0:
+            return (width - self.GAP * (cols - 1)) // cols
+        return min(self.MAX_SIDE, (width - self.GAP * (cols - 1)) // cols)
 
     def _reflow(self) -> None:
         width = max(1, self.width())
@@ -469,6 +575,7 @@ class _TileGrid(QWidget):
         visible = set(keys)
         for key, tile in self._tiles.items():
             tile.setVisible(key in visible)
+        self._rects = {}
         if not keys:
             self._cols, self._cell, self._side = 1, 0, 0
             self.setFixedHeight(0)
@@ -476,39 +583,36 @@ class _TileGrid(QWidget):
 
         if self._columns > 0:
             cols = min(self._columns, len(keys))
-            max_side = self.MAX_SIDE_FIXED
         else:
             cols = max(1, (width + self.GAP) // (self.MIN_SIDE + self.GAP))
             cols = min(cols, len(keys))
-            max_side = self.MAX_SIDE
-        side = (width - self.GAP * (cols - 1)) // cols
-        side = max(160, min(max_side, side))
-        self._cols, self._side, self._cell = cols, side, side + self.GAP
+        base = max(140, self._base_side(width, cols))
+        self._cols, self._side, self._cell = cols, base, base + self.GAP
 
-        for index, key in enumerate(keys):
-            row, col = divmod(index, cols)
+        # 流式排版：按当前比例从左到右摆，一行摆不下就换行；行高取该行最高方块
+        x, y, row_h = 0, 0, 0
+        for key in keys:
+            scale = self._sizes.get(key, trend.SIZE_DEFAULT)
+            side = max(140, min(width, int(round(base * scale))))
+            if x > 0 and x + side > width:
+                x = 0
+                y += row_h + self.GAP
+                row_h = 0
             tile = self._tiles[key]
             tile.setFixedSize(side, side)
-            tile.move(col * self._cell, row * self._cell)
-
-        rows = (len(keys) + cols - 1) // cols
-        self.setFixedHeight(rows * side + (rows - 1) * self.GAP)
+            tile.move(x, y)
+            self._rects[key] = (x, y, side)
+            x += side + self.GAP
+            row_h = max(row_h, side)
+        self.setFixedHeight(y + row_h)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
         self._reflow()
 
 
-_PRESET_COLORS: tuple[tuple[str, str], ...] = (
-    ('#0f6cbd', '蓝'),
-    ('#00a6a6', '青'),
-    ('#1a7f37', '绿'),
-    ('#d97706', '橙'),
-    ('#cf222e', '红'),
-    ('#8250df', '紫'),
-    ('#d6409f', '粉'),
-)
-"""样式面板里的预设主色（空字符串表示跟随主题默认色，单独用「默认」按钮）。"""
+_SWATCHES_PER_ROW: int = 9
+"""样式面板里预设色块的每行个数（18 个预设正好两行）。"""
 
 
 class _StylePopup(QFrame):
@@ -541,28 +645,38 @@ class _StylePopup(QFrame):
         row += 1
 
         grid.addWidget(CaptionLabel('主题色', self), row, 0)
-        color_row = QHBoxLayout()
-        color_row.setSpacing(5)
-        self.default_color_button = TransparentPushButton('默认', self)
-        self.default_color_button.setToolTip('跟随主题默认蓝色')
-        self.default_color_button.setCheckable(True)
-        color_row.addWidget(self.default_color_button)
+        color_box = QVBoxLayout()
+        color_box.setSpacing(6)
+        swatch_grid = QGridLayout()
+        swatch_grid.setHorizontalSpacing(6)
+        swatch_grid.setVerticalSpacing(6)
         self._swatches: dict[str, _QtPushButton] = {}
-        for color, name in _PRESET_COLORS:
+        for index, (color, name) in enumerate(trend.PRESET_COLORS):
             swatch = _QtPushButton(self)
             swatch.setFixedSize(22, 22)
             swatch.setCheckable(True)
             swatch.setCursor(Qt.CursorShape.PointingHandCursor)
             swatch.setToolTip(f'{name} {color}')
+            swatch.setAccessibleName(name)
             swatch.clicked.connect(lambda checked=False, c=color: self._pick_color(c))
             self._swatches[color] = swatch
-            color_row.addWidget(swatch)
+            swatch_grid.addWidget(swatch, index // _SWATCHES_PER_ROW, index % _SWATCHES_PER_ROW)
+        swatch_holder = QWidget(self)
+        swatch_holder.setLayout(swatch_grid)
+        color_box.addWidget(swatch_holder)
+        action_row = QHBoxLayout()
+        action_row.setSpacing(6)
+        self.default_color_button = TransparentPushButton('默认', self)
+        self.default_color_button.setToolTip('跟随主题默认蓝色（浅色 #0f6cbd / 深色 #60cdff）')
+        self.default_color_button.setCheckable(True)
+        action_row.addWidget(self.default_color_button)
         self.custom_color_button = TransparentPushButton('自定义…', self)
         self.custom_color_button.setToolTip('用取色器选一个自定义主色')
         self.custom_color_button.clicked.connect(self._choose_custom_color)
-        color_row.addWidget(self.custom_color_button)
-        color_row.addStretch(1)
-        grid.addLayout(color_row, row, 1)
+        action_row.addWidget(self.custom_color_button)
+        action_row.addStretch(1)
+        color_box.addLayout(action_row)
+        grid.addLayout(color_box, row, 1)
         row += 1
 
         grid.addWidget(CaptionLabel('显示', self), row, 0)
@@ -597,6 +711,44 @@ class _StylePopup(QFrame):
         grid.addWidget(self.columns_combo, row, 1)
         row += 1
 
+        grid.addWidget(CaptionLabel('展示范围', self), row, 0)
+        self.days_combo = ComboBox(self)
+        for value, label in trend.DAY_CHOICES:
+            self.days_combo.addItem(label, userData=value)
+        self.days_combo.setFixedWidth(140)
+        self.days_combo.setToolTip('图表只画最近这么多天（以最后一条记录那天为终点）')
+        grid.addWidget(self.days_combo, row, 1)
+        row += 1
+
+        grid.addWidget(CaptionLabel('方块大小', self), row, 0)
+        size_box = QVBoxLayout()
+        size_box.setSpacing(2)
+        self._size_sliders: dict[str, Slider] = {}
+        self._size_labels: dict[str, CaptionLabel] = {}
+        for key, label in trend.METRICS:
+            line = QHBoxLayout()
+            line.setSpacing(8)
+            name_label = CaptionLabel(label, self)
+            name_label.setFixedWidth(78)
+            slider = Slider(Qt.Orientation.Horizontal, self)
+            slider.setRange(int(round(trend.SIZE_MIN * 100)), int(round(trend.SIZE_MAX * 100)))
+            slider.setSingleStep(5)
+            slider.setPageStep(10)
+            slider.setFixedWidth(112)
+            slider.setToolTip(f'调整「{label}」方块的展示面积（60%–200%）')
+            value_label = CaptionLabel('100%', self)
+            value_label.setFixedWidth(42)
+            line.addWidget(name_label)
+            line.addWidget(slider)
+            line.addWidget(value_label)
+            line.addStretch(1)
+            size_box.addLayout(line)
+            self._size_sliders[key] = slider
+            self._size_labels[key] = value_label
+            slider.valueChanged.connect(lambda value, k=key: self._on_size_changed(k, value))
+        grid.addLayout(size_box, row, 1)
+        row += 1
+
         grid.addWidget(CaptionLabel('报告主题', self), row, 0)
         self.theme_combo = ComboBox(self)
         for key, label in trend.REPORT_THEMES:
@@ -615,6 +767,7 @@ class _StylePopup(QFrame):
         self.default_color_button.clicked.connect(lambda: self._pick_color(''))
         self.chart_combo.currentIndexChanged.connect(self._on_changed)
         self.columns_combo.currentIndexChanged.connect(self._on_changed)
+        self.days_combo.currentIndexChanged.connect(self._on_changed)
         self.theme_combo.currentIndexChanged.connect(self._on_changed)
         self.grid_check.stateChanged.connect(self._on_changed)
         self.dots_check.stateChanged.connect(self._on_changed)
@@ -648,12 +801,19 @@ class _StylePopup(QFrame):
             self.chart_combo.setCurrentIndex(chart_index if chart_index >= 0 else 0)
             columns_index = self.columns_combo.findData(self._style['columns'])
             self.columns_combo.setCurrentIndex(columns_index if columns_index >= 0 else 0)
+            days_index = self.days_combo.findData(self._style['days'])
+            self.days_combo.setCurrentIndex(days_index if days_index >= 0 else 0)
             theme_index = self.theme_combo.findData(self._style['theme'])
             self.theme_combo.setCurrentIndex(theme_index if theme_index >= 0 else 0)
             self.grid_check.setChecked(bool(self._style['grid']))
             self.dots_check.setChecked(bool(self._style['dots']))
             self.radius_slider.setValue(int(self._style['radius']))
             self.radius_value.setText(f"{self._style['radius']} px")
+            sizes = self._style.get('sizes', {})
+            for key, slider in self._size_sliders.items():
+                pct = int(round(float(sizes.get(key, trend.SIZE_DEFAULT)) * 100))
+                slider.setValue(pct)
+                self._size_labels[key].setText(f'{pct}%')
             color = self._style['color']
             self.default_color_button.setChecked(color == '')
             for preset, swatch in self._swatches.items():
@@ -675,6 +835,18 @@ class _StylePopup(QFrame):
         if chosen.isValid():
             self._pick_color(chosen.name())
 
+    def _on_size_changed(self, key: str, value: int) -> None:
+        pct = int(value)
+        self._size_labels[key].setText(f'{pct}%')
+        if self._syncing:
+            return
+        sizes = dict(self._style.get('sizes', {}))
+        sizes[key] = round(pct / 100.0, 2)
+        style = dict(self._style)
+        style['sizes'] = sizes
+        self._style = trend.normalize_style(style)
+        self._panel.apply_style(self._style)
+
     def _on_changed(self, *_args) -> None:
         if self._syncing:
             return
@@ -685,6 +857,8 @@ class _StylePopup(QFrame):
             'dots': self.dots_check.isChecked(),
             'radius': int(self.radius_slider.value()),
             'columns': self.columns_combo.currentData(),
+            'days': self.days_combo.currentData(),
+            'sizes': dict(self._style.get('sizes', {})),
             'theme': self.theme_combo.currentData(),
         }
         self._style = trend.normalize_style(style)
@@ -732,7 +906,7 @@ class AssetTrendPanel(QWidget):
         header.addWidget(title)
         header.addStretch(1)
         self.style_button = PushButton('样式', self)
-        self.style_button.setToolTip('自定义图表类型、主题色、网格线、数据点、圆角、列数与报告主题')
+        self.style_button.setToolTip('自定义图表类型、主题色、网格线、数据点、圆角、列数、展示范围、方块大小与报告主题')
         self.style_button.clicked.connect(self._toggle_style_popup)
         header.addWidget(self.style_button)
         self.reset_button = TransparentPushButton('恢复默认', self)
@@ -749,8 +923,9 @@ class AssetTrendPanel(QWidget):
 
         self.hint_label = CaptionLabel(
             '数据来自 plugin_data/account_record/snapshots.json；同一天多次记录只取最后一次有效值。'
-            '拖动方块标题左侧的 ⠿ 调整顺序，点「隐藏」收起指标，点「样式」自定义图表外观；'
-            '顺序、显隐与样式会同步到离线报告。点击图上任意位置可查看当天具体数值。',
+            '拖动方块标题左侧的 ⠿ 调整顺序，拖动右下角斜纹调整方块大小（双击恢复 100%），'
+            '点「隐藏」收起指标，点「样式」自定义图表外观；'
+            '顺序、显隐、大小与样式会同步到离线报告。点击图上任意位置可查看当天具体数值。',
             self,
         )
         self.hint_label.setWordWrap(True)
@@ -805,6 +980,9 @@ class AssetTrendPanel(QWidget):
         chart = TrendChart(tile, framed=False)
         tile_layout.addWidget(chart, 1)
 
+        grip = _SizeGrip(self, key, tile)
+        if hasattr(tile, 'set_grip'):
+            tile.set_grip(grip)
         self._charts[key] = chart
         self._latest_labels[key] = latest
         self._delta_labels[key] = delta
@@ -850,6 +1028,7 @@ class AssetTrendPanel(QWidget):
 
     def _apply_style(self, style: dict) -> None:
         """把样式应用到所有方块、图表与网格（不落盘）。"""
+        days_changed = self._style.get('days') != trend.normalize_style(style).get('days')
         self._style = trend.normalize_style(style)
         for tile in self._tiles.values():
             if hasattr(tile, 'set_style'):
@@ -857,8 +1036,11 @@ class AssetTrendPanel(QWidget):
         for chart in self._charts.values():
             chart.set_style(self._style)
         self._grid.set_columns(self._style['columns'])
+        self._grid.set_sizes(self._style['sizes'])
         if self._style_popup is not None:
             self._style_popup.set_style(self._style)
+        if days_changed:
+            self._redraw()
 
     def apply_style(self, style: dict) -> None:
         """应用并保存样式，同时重写离线报告。"""
@@ -868,6 +1050,24 @@ class AssetTrendPanel(QWidget):
     def reset_style(self) -> None:
         """只把样式恢复为默认值。"""
         self._apply_style(dict(trend.DEFAULT_STYLE))
+        self._persist()
+
+    # ---------- 单个方块大小 ----------
+
+    def tile_scale(self, key: str) -> float:
+        """某个指标当前的边长倍率。"""
+        return float(self._style.get('sizes', {}).get(key, trend.SIZE_DEFAULT))
+
+    def preview_size(self, key: str, scale: float) -> None:
+        """拖动缩放手柄时即时调整某个指标的大小（不落盘）。"""
+        sizes = dict(self._style.get('sizes', {}))
+        sizes[key] = scale
+        style = dict(self._style)
+        style['sizes'] = sizes
+        self._apply_style(style)
+
+    def commit_size(self) -> None:
+        """松开手柄 / 双击复位后保存大小并重写报告。"""
         self._persist()
 
     def _toggle_style_popup(self) -> None:
@@ -961,7 +1161,10 @@ class AssetTrendPanel(QWidget):
                 days.add(day)
 
         for key, _label in METRICS:
-            series = trend.daily_series(self._records, key)[-MAX_CHART_POINTS:]
+            series = trend.recent_series(
+                trend.daily_series(self._records, key),
+                int(self._style.get('days', trend.DAY_DEFAULT)),
+            )[-MAX_CHART_POINTS:]
             self._charts[key].set_points(series, key)
 
             latest_label = self._latest_labels[key]

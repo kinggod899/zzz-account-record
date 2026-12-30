@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import datetime
 from typing import Any, Iterable
 
 SPARK_CHARS: str = '▁▂▃▄▅▆▇█'
@@ -55,6 +56,49 @@ STYLE_RADIUS_MIN: int = 0
 STYLE_RADIUS_MAX: int = 24
 STYLE_RADIUS_DEFAULT: int = 10
 
+DAY_CHOICES: tuple[tuple[int, str], ...] = (
+    (7, '近 7 天'),
+    (14, '近 14 天'),
+    (30, '近 30 天'),
+    (60, '近 60 天'),
+    (90, '近 90 天'),
+    (120, '近 120 天'),
+    (180, '近 180 天'),
+    (365, '近 365 天'),
+    (0, '全部'),
+)
+"""图表展示的时间范围：以最后一条记录那天为终点往前数天，0 表示全部。"""
+
+DAY_DEFAULT: int = 90
+"""默认展示最近 90 天。"""
+
+SIZE_MIN: float = 0.6
+SIZE_MAX: float = 2.0
+SIZE_DEFAULT: float = 1.0
+"""单个指标方块的边长倍率范围：0.6–2.0 倍（面积 0.36–4 倍），默认 1.0。"""
+
+PRESET_COLORS: tuple[tuple[str, str], ...] = (
+    ('#0f6cbd', '蓝'),
+    ('#0284c7', '天蓝'),
+    ('#06b6d4', '湖青'),
+    ('#00a6a6', '青'),
+    ('#0d9488', '松石'),
+    ('#1a7f37', '绿'),
+    ('#65a30d', '草绿'),
+    ('#ca8a04', '金黄'),
+    ('#d97706', '橙'),
+    ('#ea580c', '橘红'),
+    ('#cf222e', '红'),
+    ('#e11d48', '玫红'),
+    ('#d6409f', '粉'),
+    ('#a855f7', '浅紫'),
+    ('#8250df', '紫'),
+    ('#6366f1', '靛蓝'),
+    ('#8a5a2b', '棕'),
+    ('#475569', '石墨'),
+)
+"""样式面板与离线报告共用的预设主色（色值, 中文名）；按色相从冷到暖再到中性排列。"""
+
 DEFAULT_STYLE: dict[str, Any] = {
     'chart': 'area',
     'color': '',
@@ -62,6 +106,7 @@ DEFAULT_STYLE: dict[str, Any] = {
     'dots': True,
     'radius': STYLE_RADIUS_DEFAULT,
     'columns': 0,
+    'days': DAY_DEFAULT,
     'theme': 'auto',
 }
 """趋势页与离线报告的外观样式默认值。
@@ -71,10 +116,33 @@ DEFAULT_STYLE: dict[str, Any] = {
 * ``grid`` / ``dots``：是否显示横向网格线 / 数据点；
 * ``radius``：卡片圆角像素（0–24）；
 * ``columns``：方块网格固定列数，0 为按宽度自动；
+* ``days``：图表展示范围（近 7/14/30/60/90/120/180/365 天或 0=全部）；
+* ``sizes``：每个指标的边长倍率（键 -> 0.6–2.0），见 ``normalize_sizes``；
 * ``theme``：离线报告主题 ``auto`` / ``light`` / ``dark``。
 """
 
 _HEX_DIGITS = set('0123456789abcdefABCDEF')
+
+
+def default_sizes() -> dict[str, float]:
+    """每个指标默认 1.0 倍。"""
+    return {key: SIZE_DEFAULT for key, _ in METRICS}
+
+
+def normalize_sizes(value: object) -> dict[str, float]:
+    """把单个指标尺寸表整理成 ``{指标键: 倍率}``：缺省 1.0，越界收回 0.6–2.0。"""
+    result = default_sizes()
+    if not isinstance(value, dict):
+        return result
+    for key in result:
+        raw = value.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        number = float(raw)
+        if number != number:  # NaN
+            continue
+        result[key] = round(max(SIZE_MIN, min(SIZE_MAX, number)), 2)
+    return result
 
 
 def normalize_color(value: object) -> str:
@@ -130,7 +198,29 @@ def normalize_style(style: object) -> dict[str, Any]:
     if isinstance(theme, str) and any(key == theme for key, _ in REPORT_THEMES):
         result['theme'] = theme
 
+    days = style.get('days')
+    if isinstance(days, int) and not isinstance(days, bool):
+        if any(choice == days for choice, _ in DAY_CHOICES):
+            result['days'] = days
+
+    result['sizes'] = normalize_sizes(style.get('sizes'))
+
     return result
+
+
+def recent_series(series: list[tuple[str, int]], days: int) -> list[tuple[str, int]]:
+    """按「近 N 天」（以最后一条日期为终点）截取按日序列；``days <= 0`` 表示全部。"""
+    if days <= 0 or not series:
+        return list(series)
+    if len(series) <= 1:
+        return list(series)
+    last_day = series[-1][0]
+    try:
+        last = datetime.date.fromisoformat(last_day)
+    except ValueError:
+        return list(series[-days:])
+    cutoff = (last - datetime.timedelta(days=days - 1)).isoformat()
+    return [item for item in series if item[0] >= cutoff]
 
 
 def metric_label(key: str) -> str:

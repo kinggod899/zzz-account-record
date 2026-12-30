@@ -23,7 +23,7 @@ from .const import APP_ID
 
 REPORT_FILE_NAME: str = 'trend.html'
 MAX_TABLE_ROWS: int = 20
-MAX_REPORT_POINTS: int = 120
+MAX_REPORT_POINTS: int = 366
 STORAGE_KEY: str = 'zzz-account-record-trend-prefs'
 
 TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -268,6 +268,7 @@ def _chart_section(
     series: list[tuple[str, int]],
     hidden: bool = False,
     chart_type: str = 'area',
+    size: float = 1.0,
 ) -> str:
     """单个指标的正方形图表卡片：拖动柄 + 标题 + 隐藏按钮 + 最新值 + 读数 + 折线/柱状 SVG。"""
     label = _METRIC_LABELS.get(key, key)
@@ -280,7 +281,7 @@ def _chart_section(
         latest_html = '<span class="chart-latest">—</span>'
         readout = '暂无数据'
     return (
-        f'<section class="chart-card{hidden_class}" data-key="{key}">'
+        f'<section class="chart-card{hidden_class}" data-key="{key}" style="--scale: {size:.2f}">'
         '<div class="chart-head">'
         '<span class="drag-handle" title="按住拖动调整顺序">⠿</span>'
         f'<span class="chart-title">{html.escape(label)}</span>'
@@ -318,11 +319,34 @@ def _table_html(records: list[dict[str, Any]]) -> str:
     )
 
 
+def _swatches_html() -> str:
+    items: list[str] = []
+    for color, name in trend.PRESET_COLORS:
+        items.append(
+            f'<button type="button" class="swatch" data-color="{color}" '
+            f'title="{html.escape(name)} {color}" aria-label="{html.escape(name)}" '
+            f'style="background:{color}"></button>'
+        )
+    return '<span class="swatches" id="st-swatches">' + ''.join(items) + '</span>'
+
+
+def _size_rows_html() -> str:
+    rows: list[str] = []
+    for key, label in trend.METRICS:
+        rows.append(
+            f'<label class="size-row"><span class="size-name">{html.escape(label)}</span>'
+            f'<input type="range" data-size-key="{key}" min="60" max="200" step="5" value="100">'
+            f'<span class="size-val" data-size-val="{key}">100%</span></label>'
+        )
+    return '<div class="size-panel">' + ''.join(rows) + '</div>'
+
+
 def _style_panel_html() -> str:
     return (
         '<div class="style-panel" id="style-panel" hidden>'
         f'<label>图表类型<select id="st-chart">{_OPTION_HTML["chart"]}</select></label>'
         '<label>主题色<span class="color-wrap"><input type="color" id="st-color" value="#0f6cbd">'
+        f'{_swatches_html()}'
         '<button type="button" class="ghost-btn" id="st-color-default">跟随主题</button></span></label>'
         '<label class="check"><input type="checkbox" id="st-grid">网格线</label>'
         '<label class="check"><input type="checkbox" id="st-dots">数据点</label>'
@@ -331,6 +355,7 @@ def _style_panel_html() -> str:
         f'<label>每行列数<select id="st-columns">{_OPTION_HTML["columns"]}</select></label>'
         f'<label>报告主题<select id="st-theme">{_OPTION_HTML["theme"]}</select></label>'
         '<button type="button" class="ghost-btn" id="st-reset">重置样式</button>'
+        f'{_size_rows_html()}'
         '</div>'
     )
 
@@ -357,11 +382,13 @@ def generate_report_html(
     chart_type = style_dict['chart']
     radius = style_dict['radius']
     columns = style_dict['columns']
+    days = int(style_dict['days'])
+    sizes = style_dict['sizes']
     theme = style_dict['theme']
     custom_color = style_dict['color']
 
     series_by_key = {
-        key: trend.daily_series(record_list, key)[-MAX_REPORT_POINTS:]
+        key: trend.recent_series(trend.daily_series(record_list, key), days)[-MAX_REPORT_POINTS:]
         for key in order_keys
     }
 
@@ -387,7 +414,13 @@ def generate_report_html(
         for key in order_keys
     )
     chart_sections = ''.join(
-        _chart_section(key, series_by_key[key], key in hidden_set, chart_type)
+        _chart_section(
+            key,
+            series_by_key[key],
+            key in hidden_set,
+            chart_type,
+            float(sizes.get(key, trend.SIZE_DEFAULT)),
+        )
         for key in order_keys
     )
 
@@ -469,7 +502,22 @@ h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
 .style-panel input[type="color"] {{ width: 34px; height: 24px; padding: 1px; cursor: pointer; }}
 .style-panel input[type="range"] {{ width: 110px; accent-color: var(--line); }}
 .style-panel input[type="checkbox"] {{ accent-color: var(--line); }}
-.color-wrap, .range-wrap {{ display: inline-flex; align-items: center; gap: 6px; }}
+.color-wrap, .range-wrap {{ display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+.swatches {{ display: inline-flex; flex-wrap: wrap; gap: 5px; align-items: center; }}
+.swatch {{
+  width: 18px; height: 18px; border-radius: 50%; padding: 0; cursor: pointer;
+  border: 2px solid transparent; box-shadow: 0 0 0 1px var(--border);
+}}
+.swatch:hover {{ transform: scale(1.12); }}
+.swatch.active {{ box-shadow: 0 0 0 2px var(--text); }}
+.size-panel {{
+  flex: 1 1 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 6px 18px; padding-top: 4px; border-top: 1px dashed var(--border);
+}}
+.size-row {{ display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }}
+.size-name {{ min-width: 78px; }}
+.size-row input[type="range"] {{ flex: 1 1 auto; min-width: 60px; }}
+.size-val {{ min-width: 40px; text-align: right; font-variant-numeric: tabular-nums; }}
 #st-radius-val {{ min-width: 40px; font-variant-numeric: tabular-nums; }}
 .hidden-bar {{
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
@@ -496,17 +544,15 @@ h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
 .card-delta.flat, .chart-delta.flat {{ color: var(--muted); }}
 .card-day {{ color: var(--muted); font-size: 11px; margin-top: 4px; }}
 .charts {{
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 14px;
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 14px;
+  --unit: 320px; --gap: 14px;
 }}
-.charts[data-cols="1"] {{ grid-template-columns: repeat(1, minmax(0, 1fr)); }}
-.charts[data-cols="2"] {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-.charts[data-cols="3"] {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
-.charts[data-cols="4"] {{ grid-template-columns: repeat(4, minmax(0, 1fr)); }}
 .chart-card {{
   background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 12px 14px 8px; display: flex; flex-direction: column;
-  aspect-ratio: 1 / 1; min-width: 0; overflow: hidden;
+  flex: 0 0 auto; min-width: 0; overflow: hidden;
+  width: min(calc(var(--unit) * var(--scale, 1)), 100%);
+  aspect-ratio: 1 / 1; height: auto;
   transition: box-shadow .15s, opacity .15s;
 }}
 .chart-card.dragging {{ opacity: .45; box-shadow: 0 0 0 2px var(--line) inset; }}
@@ -596,6 +642,7 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
   var stChart = document.getElementById('st-chart');
   var stColor = document.getElementById('st-color');
   var stColorDefault = document.getElementById('st-color-default');
+  var stSwatches = document.querySelectorAll('#st-swatches .swatch');
   var stGrid = document.getElementById('st-grid');
   var stDots = document.getElementById('st-dots');
   var stRadius = document.getElementById('st-radius');
@@ -603,6 +650,8 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
   var stColumns = document.getElementById('st-columns');
   var stTheme = document.getElementById('st-theme');
   var stReset = document.getElementById('st-reset');
+  var sizeInputs = document.querySelectorAll('.size-panel input[data-size-key]');
+  var sizeVals = document.querySelectorAll('.size-panel [data-size-val]');
   var dragItem = null;
 
   function children(container) {{
@@ -646,6 +695,16 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
     result.radius = isFinite(radius) ? Math.max(0, Math.min(24, Math.round(radius))) : DEFAULT_STYLE.radius;
     var columns = Number(src.columns);
     result.columns = [0, 1, 2, 3, 4].indexOf(columns) >= 0 ? columns : DEFAULT_STYLE.columns;
+    var days = Number(src.days);
+    result.days = src.days !== undefined && [7, 14, 30, 60, 90, 120, 180, 365, 0].indexOf(days) >= 0
+      ? days : DEFAULT_STYLE.days;
+    result.sizes = {{}};
+    DEFAULT_ORDER.forEach(function (key) {{
+      var fallback = (DEFAULT_STYLE.sizes && typeof DEFAULT_STYLE.sizes[key] === 'number')
+        ? DEFAULT_STYLE.sizes[key] : 1;
+      var raw = (src.sizes && typeof src.sizes === 'object') ? Number(src.sizes[key]) : NaN;
+      result.sizes[key] = isFinite(raw) ? Math.max(0.6, Math.min(2, Math.round(raw * 100) / 100)) : fallback;
+    }});
     result.theme = ['auto', 'light', 'dark'].indexOf(src.theme) >= 0 ? src.theme : DEFAULT_STYLE.theme;
     return result;
   }}
@@ -717,6 +776,36 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
       var fallback = getComputedStyle(document.documentElement).getPropertyValue('--line-default').trim();
       stColor.value = /^#[0-9a-fA-F]{{6}}$/.test(fallback) ? fallback : '#0f6cbd';
     }}
+    Array.prototype.forEach.call(stSwatches, function (btn) {{
+      btn.classList.toggle('active', !!style.color && btn.dataset.color === style.color);
+    }});
+    Array.prototype.forEach.call(sizeInputs, function (input) {{
+      var key = input.dataset.sizeKey;
+      var pct = Math.round((Number(style.sizes[key]) || 1) * 100);
+      input.value = String(pct);
+    }});
+    Array.prototype.forEach.call(sizeVals, function (el) {{
+      var key = el.dataset.sizeVal;
+      el.textContent = Math.round((Number(style.sizes[key]) || 1) * 100) + '%';
+    }});
+  }}
+
+  function layoutCharts() {{
+    var gap = 14;
+    var width = chartsEl.clientWidth;
+    if (!width) return;
+    var visible = state.order.filter(function (key) {{
+      return state.hidden.indexOf(key) < 0 && panelEl(chartsEl, key);
+    }}).length || 1;
+    var cols = Number(state.style.columns) || 0;
+    if (cols > 0) {{
+      cols = Math.min(cols, visible);
+    }} else {{
+      cols = Math.max(1, Math.floor((width + gap) / (300 + gap)));
+      cols = Math.min(cols, visible);
+    }}
+    var unit = (width - gap * (cols - 1)) / cols;
+    chartsEl.style.setProperty('--unit', Math.max(120, unit).toFixed(2) + 'px');
   }}
 
   function applyStyle() {{
@@ -736,6 +825,12 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
     Array.prototype.forEach.call(document.querySelectorAll('.chart-variants'), function (el) {{
       el.dataset.chart = style.chart;
     }});
+    Array.prototype.forEach.call(document.querySelectorAll('.chart-card'), function (card) {{
+      var key = card.dataset.key;
+      var scale = Number(style.sizes[key]) || 1;
+      card.style.setProperty('--scale', String(scale));
+    }});
+    layoutCharts();
     syncStyleControls();
     updateReset();
   }}
@@ -797,6 +892,15 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
     applyStyle();
     saveState();
   }});
+  Array.prototype.forEach.call(stSwatches, function (btn) {{
+    btn.addEventListener('click', function () {{
+      var color = normalizeColor(btn.dataset.color);
+      if (!color) return;
+      state.style.color = color;
+      applyStyle();
+      saveState();
+    }});
+  }});
   stGrid.addEventListener('change', function () {{
     state.style.grid = stGrid.checked;
     applyStyle();
@@ -827,6 +931,15 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
     applyStyle();
     saveState();
   }});
+  Array.prototype.forEach.call(sizeInputs, function (input) {{
+    input.addEventListener('input', function () {{
+      var key = input.dataset.sizeKey;
+      state.style.sizes[key] = Math.max(0.6, Math.min(2, Math.round(Number(input.value)) / 100));
+      applyStyle();
+      saveState();
+    }});
+  }});
+  window.addEventListener('resize', layoutCharts);
 
   Array.prototype.forEach.call(document.querySelectorAll('.chart-card'), function (card) {{
     var handle = card.querySelector('.drag-handle');
