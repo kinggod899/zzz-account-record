@@ -720,6 +720,22 @@ class _StylePopup(QFrame):
         grid.addWidget(self.days_combo, row, 1)
         row += 1
 
+        grid.addWidget(CaptionLabel('显示指标', self), row, 0)
+        show_box = QGridLayout()
+        show_box.setHorizontalSpacing(10)
+        show_box.setVerticalSpacing(4)
+        self._show_checks: dict[str, CheckBox] = {}
+        self._hidden: set[str] = set()
+        for index, (key, label) in enumerate(trend.METRICS):
+            box = CheckBox(label, self)
+            box.setChecked(True)
+            box.setToolTip(f'取消勾选后「{label}」不在趋势页与离线报告里展示')
+            box.stateChanged.connect(lambda _state, k=key: self._on_show_changed(k))
+            show_box.addWidget(box, index // 2, index % 2)
+            self._show_checks[key] = box
+        grid.addLayout(show_box, row, 1)
+        row += 1
+
         grid.addWidget(CaptionLabel('方块大小', self), row, 0)
         size_box = QVBoxLayout()
         size_box.setSpacing(2)
@@ -821,6 +837,25 @@ class _StylePopup(QFrame):
         finally:
             self._syncing = False
 
+    def set_hidden(self, hidden) -> None:
+        """同步各指标「显示」勾选状态（勾上=展示，取消=隐藏），不触发回调。"""
+        self._hidden = set(trend.normalize_hidden(hidden))
+        self._syncing = True
+        try:
+            for key, box in self._show_checks.items():
+                box.setChecked(key not in self._hidden)
+        finally:
+            self._syncing = False
+
+    def _on_show_changed(self, key: str) -> None:
+        """勾掉某个指标就隐藏它，重新勾上就恢复展示。"""
+        if self._syncing:
+            return
+        if self._show_checks[key].isChecked():
+            self._panel.show_metric(key)
+        else:
+            self._panel.hide_metric(key)
+
     def _pick_color(self, color: str) -> None:
         self._style['color'] = trend.normalize_color(color)
         self.set_style(self._style)
@@ -906,7 +941,7 @@ class AssetTrendPanel(QWidget):
         header.addWidget(title)
         header.addStretch(1)
         self.style_button = PushButton('样式', self)
-        self.style_button.setToolTip('自定义图表类型、主题色、网格线、数据点、圆角、列数、展示范围、方块大小与报告主题')
+        self.style_button.setToolTip('自定义图表类型、主题色、网格线、数据点、圆角、列数、展示范围、显示指标、方块大小与报告主题')
         self.style_button.clicked.connect(self._toggle_style_popup)
         header.addWidget(self.style_button)
         self.reset_button = TransparentPushButton('恢复默认', self)
@@ -924,7 +959,7 @@ class AssetTrendPanel(QWidget):
         self.hint_label = CaptionLabel(
             '数据来自 plugin_data/account_record/snapshots.json；同一天多次记录只取最后一次有效值。'
             '拖动方块标题左侧的 ⠿ 调整顺序，拖动右下角斜纹调整方块大小（双击恢复 100%），'
-            '点「隐藏」收起指标，点「样式」自定义图表外观；'
+            '点「隐藏」收起指标，点「样式」自定义图表外观并勾选要展示的指标；'
             '顺序、显隐、大小与样式会同步到离线报告。点击图上任意位置可查看当天具体数值。',
             self,
         )
@@ -994,6 +1029,8 @@ class AssetTrendPanel(QWidget):
         """把当前顺序与隐藏集合同步到网格和「已隐藏」工具条。"""
         self._grid.set_layout(self._order, self._hidden)
         self._rebuild_hidden_bar()
+        if self._style_popup is not None:
+            self._style_popup.set_hidden(self._hidden)
 
     def _rebuild_hidden_bar(self) -> None:
         while self._hidden_layout.count():
@@ -1079,6 +1116,7 @@ class AssetTrendPanel(QWidget):
             self._style_popup = popup = _StylePopup(self)
         popup.sync_theme()
         popup.set_style(self._style)
+        popup.set_hidden(self._hidden)
         popup.adjustSize()
         anchor = self.style_button.mapToGlobal(QPoint(self.style_button.width() - popup.width(), self.style_button.height() + 6))
         screen = QApplication.screenAt(anchor)

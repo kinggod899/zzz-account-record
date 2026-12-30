@@ -3,7 +3,8 @@
 生成一份自包含的 ``trend.html``：不依赖网络、不引外部脚本（仅一段内联 JS 处理
 指标拖动排序、隐藏/显示、样式调整与圆点点击读数），内嵌 CSS 与 SVG，深色/浅色主题随系统切换。
 每个指标一张正方形卡片，按网格排列；可拖动标题栏左侧的 ``⠿`` 调整顺序、点「隐藏」
-收起指标，点「样式」调整图表类型 / 主色 / 网格线 / 数据点 / 圆角 / 列数 / 报告主题；
+或在「样式」面板里取消勾选「显示指标」收起某项，点「样式」调整图表类型 / 主色 / 网格线 /
+数据点 / 圆角 / 列数 / 报告主题；
 改动记在浏览器 localStorage 里（「恢复默认」回到生成时的顺序、显隐与样式）。
 默认落在插件数据目录 ``plugin_data/account_record/trend.html``，
 每次记录完自动重写；侧栏「资产趋势」页的「打开趋势报告」按钮会重新生成并用默认浏览器打开。
@@ -341,6 +342,16 @@ def _size_rows_html() -> str:
     return '<div class="size-panel">' + ''.join(rows) + '</div>'
 
 
+def _show_rows_html() -> str:
+    items: list[str] = []
+    for key, label in trend.METRICS:
+        items.append(
+            f'<label class="check"><input type="checkbox" data-show-key="{key}" checked>'
+            f'{html.escape(label)}</label>'
+        )
+    return '<span class="show-panel" id="st-show">' + ''.join(items) + '</span>'
+
+
 def _style_panel_html() -> str:
     return (
         '<div class="style-panel" id="style-panel" hidden>'
@@ -354,6 +365,7 @@ def _style_panel_html() -> str:
         '<span id="st-radius-val">10 px</span></span></label>'
         f'<label>每行列数<select id="st-columns">{_OPTION_HTML["columns"]}</select></label>'
         f'<label>报告主题<select id="st-theme">{_OPTION_HTML["theme"]}</select></label>'
+        f'<span class="field-label">显示指标</span>{_show_rows_html()}'
         '<button type="button" class="ghost-btn" id="st-reset">重置样式</button>'
         f'{_size_rows_html()}'
         '</div>'
@@ -510,8 +522,9 @@ h1 {{ margin: 0 0 6px; font-size: 24px; font-weight: 650; }}
 }}
 .swatch:hover {{ transform: scale(1.12); }}
 .swatch.active {{ box-shadow: 0 0 0 2px var(--text); }}
-.size-panel {{
-  flex: 1 1 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+.field-label {{ color: var(--muted); }}
+.show-panel {{ display: inline-flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }}
+.size-panel {{ flex: 1 1 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 6px 18px; padding-top: 4px; border-top: 1px dashed var(--border);
 }}
 .size-row {{ display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }}
@@ -615,7 +628,7 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
   <h1>绝区零 · 账号资产趋势</h1>
   <p class="meta">{meta}</p>
   <div class="order-bar">
-    <span>拖动图表卡片左上角的 ⠿ 可调整顺序；点卡片上的「隐藏」可收起指标；点「样式」可自定义外观；改动会记在这个浏览器里。</span>
+    <span>拖动图表卡片左上角的 ⠿ 可调整顺序；点卡片上的「隐藏」或在「样式」里取消勾选可收起指标；点「样式」可自定义外观；改动会记在这个浏览器里。</span>
     <button type="button" class="ghost-btn" id="toggle-style">样式</button>
     <button type="button" class="ghost-btn" id="reset-prefs" hidden>恢复默认</button>
   </div>
@@ -652,6 +665,7 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
   var stReset = document.getElementById('st-reset');
   var sizeInputs = document.querySelectorAll('.size-panel input[data-size-key]');
   var sizeVals = document.querySelectorAll('.size-panel [data-size-val]');
+  var showInputs = document.querySelectorAll('#st-show input[data-show-key]');
   var dragItem = null;
 
   function children(container) {{
@@ -787,6 +801,9 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
     Array.prototype.forEach.call(sizeVals, function (el) {{
       var key = el.dataset.sizeVal;
       el.textContent = Math.round((Number(style.sizes[key]) || 1) * 100) + '%';
+    }});
+    Array.prototype.forEach.call(showInputs, function (input) {{
+      input.checked = state.hidden.indexOf(input.dataset.showKey) < 0;
     }});
   }}
 
@@ -936,6 +953,18 @@ footer {{ margin-top: 22px; color: var(--muted); font-size: 12px; text-align: ce
       var key = input.dataset.sizeKey;
       state.style.sizes[key] = Math.max(0.6, Math.min(2, Math.round(Number(input.value)) / 100));
       applyStyle();
+      saveState();
+    }});
+  }});
+  Array.prototype.forEach.call(showInputs, function (input) {{
+    input.addEventListener('change', function () {{
+      var key = input.dataset.showKey;
+      if (input.checked) {{
+        state.hidden = state.hidden.filter(function (k) {{ return k !== key; }});
+      }} else if (state.hidden.indexOf(key) < 0) {{
+        state.hidden.push(key);
+      }}
+      applyState();
       saveState();
     }});
   }});

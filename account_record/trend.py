@@ -168,6 +168,7 @@ def hex_to_rgb(color: str) -> tuple[int, int, int] | None:
 def normalize_style(style: object) -> dict[str, Any]:
     """把外部传入的样式字典整理成合法值：未知项丢弃、越界值收回默认。"""
     result = dict(DEFAULT_STYLE)
+    result['sizes'] = default_sizes()
     if not isinstance(style, dict):
         return result
 
