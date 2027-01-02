@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QMetaObject, Qt, QTimer, Slot
+from PySide6.QtCore import QMetaObject, QObject, Qt, QTimer, Slot
 from PySide6.QtWidgets import QApplication
 
 from one_dragon.utils.log_utils import log
@@ -61,8 +61,14 @@ def _find_main_window(app: QApplication):
     return None
 
 
-def install_sidebar(ctx=None, window=None) -> bool:
-    """在主窗口侧栏添加「资产趋势」页面。必须在主线程调用。"""
+def install_sidebar(ctx=None, window=None, force: bool = False) -> bool:
+    """在主窗口侧栏添加「资产趋势」页面。必须在主线程调用。
+
+    Args:
+        ctx: 一条龙上下文，缺省时从主窗口读取。
+        window: 主窗口实例，缺省时自动查找。
+        force: 为 True 时忽略持久化的关闭状态（供设置开关即时开启）。
+    """
     app = QApplication.instance()
     if app is None:
         return False
@@ -77,6 +83,13 @@ def install_sidebar(ctx=None, window=None) -> bool:
     if ctx is None:
         return False
 
+    if not force:
+        from . import prefs
+
+        if not prefs.load_sidebar_enabled(ctx):
+            log.info('资产趋势：侧栏入口已按用户设置关闭，跳过挂载')
+            return True
+
     try:
         from .trend_ui import OBJECT_NAME, AssetTrendInterface
 
@@ -90,6 +103,57 @@ def install_sidebar(ctx=None, window=None) -> bool:
     except Exception:
         log.error('资产趋势：添加到侧栏失败', exc_info=True)
         return False
+
+
+def uninstall_sidebar(window=None) -> bool:
+    """从主窗口侧栏和页面栈移除「资产趋势」页面。必须在主线程调用。"""
+    app = QApplication.instance()
+    if app is None:
+        return False
+
+    if window is None:
+        window = _find_main_window(app)
+    if window is None:
+        return False
+
+    try:
+        from .trend_ui import OBJECT_NAME, AssetTrendInterface
+
+        interface = window.findChild(AssetTrendInterface, OBJECT_NAME)
+        if interface is None:
+            return True
+
+        stacked = getattr(window, 'stackedWidget', None)
+        if stacked is not None and stacked.currentWidget() is interface:
+            for idx in range(stacked.count()):
+                candidate = stacked.widget(idx)
+                if candidate is not None and candidate is not interface:
+                    stacked.setCurrentWidget(candidate)
+                    break
+
+        nav = getattr(window, 'navigationInterface', None)
+        if nav is not None and hasattr(nav, 'removeWidget'):
+            nav.removeWidget(OBJECT_NAME)
+
+        if stacked is not None:
+            stacked.removeWidget(interface)
+        interface.setParent(None)
+        interface.deleteLater()
+        log.info('资产趋势：已从侧栏卸载')
+        return True
+    except Exception:
+        log.error('资产趋势：从侧栏卸载失败', exc_info=True)
+        return False
+
+
+def set_sidebar_enabled(ctx, enabled: bool, window=None) -> bool:
+    """保存侧栏开关并立即挂载或卸载「资产趋势」页面。"""
+    from . import prefs
+
+    flag = prefs.save_sidebar_enabled(ctx, enabled)
+    if flag:
+        return install_sidebar(ctx=ctx, window=window, force=True)
+    return uninstall_sidebar(window=window)
 
 
 def _schedule(attempt: int = 1) -> None:

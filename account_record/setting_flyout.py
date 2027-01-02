@@ -7,15 +7,16 @@ from one_dragon_qt.widgets.app_setting.app_setting_flyout import AppSettingFlyou
 from one_dragon_qt.widgets.setting_card.spin_box_setting_card import SpinBoxSettingCard
 from one_dragon_qt.widgets.setting_card.switch_setting_card import SwitchSettingCard
 
+from . import prefs, sidebar
 from .config import WARN_DAYS_MAX, WARN_DAYS_MIN
 from .const import APP_ID
 
 
 class AccountRecordSettingFlyout(AppSettingFlyout):
-    """配置项：月卡识别开关、剩余天数提醒阈值、小尾巴。"""
+    """配置项：月卡识别开关、剩余天数提醒阈值、小尾巴、侧栏资产趋势模块开关。"""
 
     def _setup_ui(self, layout: QVBoxLayout) -> None:
-        """摆两张卡片。"""
+        """摆设置卡片。"""
         self.monthly_switch: SwitchSettingCard = SwitchSettingCard(
             icon='',
             title='识别月卡剩余天数',
@@ -41,6 +42,15 @@ class AccountRecordSettingFlyout(AppSettingFlyout):
         )
         layout.addWidget(self.tail_switch)
 
+        self.sidebar_switch: SwitchSettingCard = SwitchSettingCard(
+            icon='',
+            title='显示资产趋势侧栏',
+            content='关闭后立即移除左侧导航栏中的「资产趋势」入口，不影响资产记录与通知',
+            margins=self.card_margins,
+        )
+        self.sidebar_switch.value_changed.connect(self._on_sidebar_toggled)
+        layout.addWidget(self.sidebar_switch)
+
     def init_config(self) -> None:
         """从配置读出当前值。"""
         config = self.ctx.run_context.get_config(
@@ -51,3 +61,8 @@ class AccountRecordSettingFlyout(AppSettingFlyout):
         self.monthly_switch.init_with_adapter(get_prop_adapter(config, 'check_monthly_card'))
         self.warn_days.init_with_adapter(get_prop_adapter(config, 'monthly_card_warn_days'))
         self.tail_switch.init_with_adapter(get_prop_adapter(config, 'tail_enabled'))
+        self.sidebar_switch.setValue(prefs.load_sidebar_enabled(self.ctx), emit_signal=False)
+
+    def _on_sidebar_toggled(self, enabled: bool) -> None:
+        """切换后立即持久化并装卸主窗口侧栏模块。"""
+        sidebar.set_sidebar_enabled(self.ctx, enabled)

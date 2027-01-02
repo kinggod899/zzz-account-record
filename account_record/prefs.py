@@ -85,3 +85,21 @@ def save_style(ctx: PluginDataCtx, style: object) -> dict[str, Any]:
     data['style'] = normalized
     _write_raw(ctx, data)
     return normalized
+
+
+def load_sidebar_enabled(ctx: PluginDataCtx) -> bool:
+    """读取是否挂载侧栏「资产趋势」入口，默认开启以兼容既有行为。"""
+    value = _read_raw(ctx).get('sidebar_enabled', True)
+    return True if value is None else bool(value)
+
+
+def save_sidebar_enabled(ctx: PluginDataCtx, enabled: bool) -> bool:
+    """保存侧栏「资产趋势」入口开关（保留既有偏好字段）。"""
+    flag = bool(enabled)
+    data = _read_raw(ctx)
+    data['order'] = trend.normalize_order(data.get('order'))
+    data['hidden'] = trend.normalize_hidden(data.get('hidden'))
+    data.setdefault('style', trend.normalize_style(data.get('style')))
+    data['sidebar_enabled'] = flag
+    _write_raw(ctx, data)
+    return flag
