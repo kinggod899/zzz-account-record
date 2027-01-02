@@ -120,6 +120,34 @@ class AccountRecordApp(ZApplication):
             return False
         return screen_utils.is_target_screen(self.ctx, screen, screen_name=screen_name)
 
+    def _describe_pull_mismatch(
+        self,
+        screen: MatLike | None,
+        tokens: list[tuple[int, int]] | None = None,
+    ) -> str:
+        """汇总当前截图未被判为调频界面的诊断信息，仅在失败路径调用。"""
+        if screen is None:
+            return '截图为 None'
+        shape = getattr(screen, 'shape', None)
+        parts: list[str] = [f'shape={shape}']
+        try:
+            store_area = self.ctx.screen_loader.get_area(const.SCREEN_PULL, const.AREA_OPEN_STORE)
+            if store_area is None:
+                parts.append(f'{const.AREA_OPEN_STORE}=未配置')
+            else:
+                ocr_list = self.ctx.ocr_service.get_ocr_result_list(
+                    image=screen,
+                    rect=store_area.rect,
+                    crop_first=True,
+                )
+                texts = [r.data for r in ocr_list] if ocr_list else []
+                parts.append(f'{const.AREA_OPEN_STORE}OCR={texts}')
+        except Exception as exc:
+            parts.append(f'{const.AREA_OPEN_STORE}诊断异常={type(exc).__name__}:{exc}')
+        if tokens is not None:
+            parts.append(f'货币条={[(v, x) for v, x in tokens]}')
+        return '，'.join(parts)
+
     def _at_pull_screen(self, screen: MatLike | None) -> bool:
         """当前是不是调频界面，判定放宽一点。
 
@@ -136,6 +164,7 @@ class AccountRecordApp(ZApplication):
         if self._at_screen(screen, const.SCREEN_PULL):
             return True
         if screen is None:
+            log.debug('调频界面判定失败：截图为 None')
             return False
         tokens = reader.read_bar(self.ctx, screen, const.SCREEN_PULL)
         if len(tokens) >= 2:
@@ -144,6 +173,10 @@ class AccountRecordApp(ZApplication):
                 len(tokens), [v for v, _ in tokens],
             )
             return True
+        log.debug(
+            '调频界面判定未命中（第 %d 次 F4 后）：%s',
+            self._pull_presses, self._describe_pull_mismatch(screen, tokens),
+        )
         return False
 
     def _press(self, key: str) -> None:
@@ -233,11 +266,16 @@ class AccountRecordApp(ZApplication):
         if self._pull_presses >= KEY_RETRY_TIMES:
             # 留一张诊断图再收场：调频界面版式变了（比如卡池消失）时，
             # 只有截图能说明当时到底是什么画面。
+            detail = self._describe_pull_mismatch(self.last_screenshot)
+            log.warning(
+                '资产记录：按了 %d 次 F4 仍未识别为调频界面（%s）',
+                KEY_RETRY_TIMES, detail,
+            )
             store_area = self.ctx.screen_loader.get_area(const.SCREEN_PULL, const.AREA_OPEN_STORE)
             diag.dump_screen(
                 self.ctx, self.last_screenshot, 'pull_not_opened',
                 [store_area] if store_area is not None else [],
-                extra=f'按了 {KEY_RETRY_TIMES} 次 F4 仍未识别为调频界面',
+                extra=f'按了 {KEY_RETRY_TIMES} 次 F4 仍未识别为调频界面；{detail}',
             )
             return self.round_fail(f'按了 {KEY_RETRY_TIMES} 次 F4 仍未打开调频')
 
